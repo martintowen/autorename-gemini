@@ -44,6 +44,13 @@ importScripts('../shared/constants.js', '../shared/timestamp.js', '../shared/sto
             return true;
         }
 
+        if (msg.type === 'MARK_PROCESSED') {
+            enqueueWrite(() => storage.markChatsProcessed(msg.ids))
+                .then(() => sendResponse({ ok: true }))
+                .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+            return true;
+        }
+
         if (msg.type === 'UNMARK_PROCESSED') {
             enqueueWrite(() => storage.unmarkChatProcessed(msg.ids))
                 .then(() => sendResponse({ ok: true }))

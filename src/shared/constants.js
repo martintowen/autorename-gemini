@@ -7,6 +7,7 @@
         SETTINGS: 'gemini_ext_settings_v2',
         PROCESSED_IDS: 'gemini_ext_processed_ids_v2',
         CHATS: 'gemini_ext_chats_v2',
+        RPC_TEMPLATE: 'gemini_ext_rpc_template_v1',
     };
 
     ns.MESSAGE_CHANNEL = 'GEMINI_EXT_BRIDGE_V2';
@@ -71,6 +72,11 @@
         suffix: { label: '在系统命名后面（后缀）' },
     };
 
+    ns.TAG_SYNC_MODES = {
+        sync_title: { label: '同步到 Gemini 标题（侧边栏可见）' },
+        local_only: { label: '仅扩展内本地标签（毫秒级，不改 Gemini 标题）' },
+    };
+
     ns.DEFAULT_TAGS = ['归档', '学习', '工作', '重要'];
 
     ns.DEFAULT_SETTINGS = {
@@ -79,6 +85,7 @@
         customTemplate: '[YYYY/MM/DD HH:mm]',
         position: 'prefix', // 'prefix' | 'suffix'
         tagStyle: 'bracket', // 'bracket' | 'corner' | 'hash' | 'paren'
+        tagSyncMode: 'sync_title', // 'sync_title' | 'local_only'
         defaultTag: '', // 新对话或快捷补加时默认附带的标签，留空则仅加时间
         tagList: [...ns.DEFAULT_TAGS],
         stabilizeDelayMs: 2500,

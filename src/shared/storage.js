@@ -54,15 +54,37 @@
         return Array.isArray(list) ? list : [];
     }
 
-    async function markChatProcessed(rawId) {
-        const id = canonicalChatId(rawId);
-        if (!id) return;
-        const list = (await getProcessedIds()).filter((x) => canonicalChatId(x) !== id);
-        list.push(id);
+    async function markChatsProcessed(rawIds) {
+        const incoming = (Array.isArray(rawIds) ? rawIds : [rawIds]).map(canonicalChatId).filter(Boolean);
+        if (incoming.length === 0) return;
+        const incomingSet = new Set(incoming);
+        const list = (await getProcessedIds()).filter((x) => !incomingSet.has(canonicalChatId(x)));
+        for (const id of incoming) {
+            if (!list.includes(id)) list.push(id);
+        }
         if (list.length > MAX_PROCESSED_HISTORY) {
             list.splice(0, list.length - MAX_PROCESSED_HISTORY);
         }
         await storageSet({ [STORAGE_KEYS.PROCESSED_IDS]: list });
+    }
+
+    async function markChatProcessed(rawId) {
+        return markChatsProcessed([rawId]);
+    }
+
+    async function getRpcTemplate() {
+        const res = await storageGet([STORAGE_KEYS.RPC_TEMPLATE]);
+        const tpl = res[STORAGE_KEYS.RPC_TEMPLATE];
+        return tpl && typeof tpl === 'object' && tpl.rpcId ? tpl : null;
+    }
+
+    async function saveRpcTemplate(tpl) {
+        if (!tpl || !tpl.rpcId) {
+            await storageSet({ [STORAGE_KEYS.RPC_TEMPLATE]: null });
+            return null;
+        }
+        await storageSet({ [STORAGE_KEYS.RPC_TEMPLATE]: tpl });
+        return tpl;
     }
 
     async function unmarkChatProcessed(rawIds) {
@@ -144,7 +166,16 @@
         const lastRename =
             incoming.lastRename !== undefined ? incoming.lastRename : existing?.lastRename || null;
 
-        return {
+        let localTags;
+        if (incoming.localTags !== undefined) {
+            localTags = Array.isArray(incoming.localTags)
+                ? Array.from(new Set(incoming.localTags.map((t) => String(t || '').trim()).filter(Boolean)))
+                : null;
+        } else if (existing?.localTags !== undefined) {
+            localTags = existing.localTags;
+        }
+
+        const record = {
             id,
             title,
             url: incoming.url || existing?.url || `https://gemini.google.com/app/${id}`,
@@ -157,6 +188,10 @@
             messageCount: mergedMessages.length || incoming.messageCount || existing?.messageCount || 0,
             lastRename,
         };
+        if (localTags !== undefined) {
+            record.localTags = localTags;
+        }
+        return record;
     }
 
     async function upsertChats(records) {
@@ -176,6 +211,7 @@
                 prev.updatedAt !== next.updatedAt ||
                 prev.url !== next.url ||
                 JSON.stringify(prev.lastRename || null) !== JSON.stringify(next.lastRename || null) ||
+                JSON.stringify(prev.localTags ?? null) !== JSON.stringify(next.localTags ?? null) ||
                 !messagesEqual(prev.messages, next.messages)
             ) {
                 map[id] = next;
@@ -207,7 +243,10 @@
         saveSettings,
         getProcessedIds,
         markChatProcessed,
+        markChatsProcessed,
         unmarkChatProcessed,
+        getRpcTemplate,
+        saveRpcTemplate,
         getChatsMap,
         upsertChats,
         deleteChats,

@@ -22,13 +22,24 @@
         buildFormattedTitle,
         parseTimestampFromTitle,
     } = ns.timestamp;
-    const { canonicalChatId, getSettings, getProcessedIds, markChatProcessed, getChatsMap } = ns.storage;
+    const {
+        canonicalChatId,
+        getSettings,
+        getProcessedIds,
+        markChatProcessed,
+        getChatsMap,
+        getRpcTemplate,
+        saveRpcTemplate,
+    } = ns.storage;
     const { parseBatchExecuteText, extractRecordsFromPayload, extractFromInlineScripts } = ns.parser;
 
     const state = {
         settings: { ...ns.DEFAULT_SETTINGS },
         processedIds: new Set(),
         capturedMeta: new Map(), // chatId -> { createdAt, updatedAt, title, timestampSource }
+        rpcTemplate: null,
+        pendingRpcRequests: new Map(),
+        rpcSeq: 0,
         isRenaming: false,
         batchState: {
             running: false,
@@ -63,14 +74,54 @@
         return new Promise((resolve) => setTimeout(resolve, ms));
     }
 
-    async function waitForCondition(fn, timeoutMs = 2500, intervalMs = 80) {
-        const deadline = Date.now() + timeoutMs;
-        while (Date.now() < deadline) {
-            const res = fn();
-            if (res) return res;
-            await sleep(intervalMs);
-        }
-        return null;
+    function nextFrame() {
+        return new Promise((resolve) => requestAnimationFrame(resolve));
+    }
+
+    function waitForCondition(fn, timeoutMs = 2000, intervalMs = 20) {
+        const immediate = fn();
+        if (immediate) return Promise.resolve(immediate);
+
+        return new Promise((resolve) => {
+            let settled = false;
+            let observer = null;
+            let timer = null;
+            const deadline = Date.now() + timeoutMs;
+
+            const cleanup = (result) => {
+                if (settled) return;
+                settled = true;
+                if (observer) observer.disconnect();
+                if (timer) clearInterval(timer);
+                resolve(result);
+            };
+
+            const check = () => {
+                try {
+                    const res = fn();
+                    if (res) {
+                        cleanup(res);
+                        return;
+                    }
+                } catch {
+                    // ignore
+                }
+                if (Date.now() >= deadline) {
+                    cleanup(null);
+                }
+            };
+
+            if (document.body) {
+                observer = new MutationObserver(check);
+                observer.observe(document.body, {
+                    childList: true,
+                    subtree: true,
+                    attributes: true,
+                    attributeFilter: ['disabled', 'aria-hidden', 'style', 'class'],
+                });
+            }
+            timer = setInterval(check, intervalMs);
+        });
     }
 
     function createEl(tag, attrs = {}, children = []) {
@@ -468,11 +519,64 @@
         }, delayMs);
     }
 
+    function postPageBridge(type, payload = {}) {
+        try {
+            window.postMessage({ source: MESSAGE_CHANNEL, type, ...payload }, '*');
+        } catch {
+            // ignore
+        }
+    }
+
+    function execRpcRenameOnPage(chatId, newTitle, timeoutMs = 8000) {
+        if (!state.rpcTemplate?.rpcId) {
+            return Promise.resolve({ ok: false, reason: 'bad_template', shouldFallback: true });
+        }
+        const requestId = `rpc_${++state.rpcSeq}_${Date.now()}`;
+        return new Promise((resolve) => {
+            const timer = setTimeout(() => {
+                state.pendingRpcRequests.delete(requestId);
+                resolve({ ok: false, reason: 'timeout', shouldFallback: true });
+            }, timeoutMs);
+
+            state.pendingRpcRequests.set(requestId, {
+                resolve: (res) => {
+                    clearTimeout(timer);
+                    resolve(res);
+                },
+            });
+
+            postPageBridge('EXEC_RENAME_RPC', {
+                requestId,
+                chatId: canonicalChatId(chatId),
+                newTitle,
+                template: state.rpcTemplate,
+            });
+        });
+    }
+
     function bindNetworkBridge() {
         window.addEventListener('message', (event) => {
             if (event.source !== window) return;
             const data = event.data;
-            if (!data || data.source !== MESSAGE_CHANNEL || data.type !== 'NETWORK_PAYLOAD') return;
+            if (!data || data.source !== MESSAGE_CHANNEL) return;
+
+            if (data.type === 'LEARNED_RENAME_RPC' && data.template?.rpcId) {
+                state.rpcTemplate = data.template;
+                saveRpcTemplate(data.template);
+                log('已学习并缓存重命名 RPC 模板:', data.template.rpcId);
+                return;
+            }
+
+            if (data.type === 'EXEC_RENAME_RPC_RESULT' && data.requestId) {
+                const pending = state.pendingRpcRequests.get(data.requestId);
+                if (pending) {
+                    state.pendingRpcRequests.delete(data.requestId);
+                    pending.resolve(data);
+                }
+                return;
+            }
+
+            if (data.type !== 'NETWORK_PAYLOAD') return;
 
             const currentChatId = extractChatId(location.pathname) || '';
             const envelopes = parseBatchExecuteText(data.text);
@@ -721,14 +825,15 @@
         return null;
     }
 
-    async function resolveTimestampForChat(chatId) {
+    async function resolveTimestampForChat(chatId, chatsMap = null) {
         if (state.settings.preferCapturedTime) {
-            const localMeta = state.capturedMeta.get(canonicalChatId(chatId));
+            const canonical = canonicalChatId(chatId);
+            const localMeta = state.capturedMeta.get(canonical);
             if (localMeta?.createdAt) {
                 return { ts: localMeta.createdAt, source: '捕获创建时刻' };
             }
-            const storedChats = await getChatsMap();
-            const stored = storedChats[canonicalChatId(chatId)];
+            const storedChats = chatsMap || (await getChatsMap());
+            const stored = storedChats[canonical];
             if (stored?.createdAt) {
                 return { ts: stored.createdAt, source: '历史创建时刻' };
             }
@@ -736,20 +841,75 @@
         return { ts: Date.now(), source: '当前时刻' };
     }
 
+    function updateSidebarTitleDom(convEl, newTitle) {
+        if (!convEl || !convEl.isConnected || !newTitle) return;
+        for (const sel of SELECTORS.conversationTitle) {
+            const target = convEl.querySelector(sel);
+            if (target) {
+                // 若存在纯文本叶子节点则优先修改该节点，避免误删内部图标/结构
+                const leaf = Array.from(target.querySelectorAll('*')).find(
+                    (el) => el.children.length === 0 && (el.textContent || '').trim().length > 0
+                );
+                if (leaf) leaf.textContent = newTitle;
+                else target.textContent = newTitle;
+                return;
+            }
+        }
+    }
+
+    function buildSidebarElementsMap() {
+        const map = new Map();
+        const items = getConversationListElements(getSidebarRoot(), true);
+        for (const el of items) {
+            const id = getElementChatId(el);
+            if (id && !map.has(id)) {
+                map.set(id, el);
+            }
+        }
+        return map;
+    }
+
+    async function collectMissingSidebarElements(sidebarMap, targetIds, maxScrollSteps = 12) {
+        const missing = new Set(targetIds.filter((id) => !sidebarMap.has(id)));
+        if (missing.size === 0) return sidebarMap;
+
+        const sidebar = getSidebarRoot();
+        const scroller = findSidebarScrollContainer(sidebar);
+        if (!scroller) return sidebarMap;
+
+        const origTop = scroller.scrollTop;
+        for (let step = 0; step < maxScrollSteps && missing.size > 0; step++) {
+            scroller.scrollTop += Math.max(260, Math.floor(scroller.clientHeight * 0.85));
+            await sleep(160);
+            for (const el of getConversationListElements(sidebar, true)) {
+                const id = getElementChatId(el);
+                if (id && !sidebarMap.has(id)) {
+                    sidebarMap.set(id, el);
+                    missing.delete(id);
+                }
+            }
+            if (scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 4) break;
+        }
+        if (missing.size > 0) {
+            scroller.scrollTop = origTop;
+        }
+        return sidebarMap;
+    }
+
     async function performUiRename(convEl, newTitle) {
         const rowAncestors = getRowAncestors(convEl);
 
         convEl.scrollIntoView({ block: 'nearest' });
         rowAncestors.forEach(triggerHover);
-        await sleep(160);
+        await nextFrame();
 
-        const moreBtn = await waitForCondition(() => findMoreMenuButton(rowAncestors), 1600, 70);
+        const moreBtn = await waitForCondition(() => findMoreMenuButton(rowAncestors), 1400, 20);
         if (!moreBtn) {
             return { ok: false, reason: 'no_more_btn', message: '未找到该对话的“更多(⋮)”操作按钮。' };
         }
 
         moreBtn.click();
-        const menuPanel = await waitForCondition(getOpenMenuPanel, 2200, 50);
+        const menuPanel = await waitForCondition(getOpenMenuPanel, 1800, 20);
         if (!menuPanel) {
             return { ok: false, reason: 'no_menu', message: '未能打开对话操作菜单。' };
         }
@@ -761,15 +921,24 @@
         }
 
         renameItem.click();
-        const inputCtx = await waitForCondition(() => findRenameInput(rowAncestors), 2200, 50);
+        const inputCtx = await waitForCondition(() => findRenameInput(rowAncestors), 1800, 20);
         if (!inputCtx) {
             return { ok: false, reason: 'no_input', message: '未能打开重命名输入框。' };
         }
 
         setNativeInputValue(inputCtx.input, newTitle);
-        await sleep(150);
 
-        const confirmBtn = findConfirmButton(inputCtx.dialog);
+        let confirmBtn = null;
+        if (inputCtx.dialog) {
+            confirmBtn = await waitForCondition(() => {
+                const btn = findConfirmButton(inputCtx.dialog);
+                return btn && !btn.disabled ? btn : null;
+            }, 500, 15);
+        } else {
+            await sleep(30);
+            confirmBtn = findConfirmButton(inputCtx.dialog);
+        }
+
         if (confirmBtn && !confirmBtn.disabled) {
             confirmBtn.click();
         } else {
@@ -782,19 +951,131 @@
         }
 
         if (inputCtx.dialog) {
-            await waitForCondition(() => !isElementVisible(inputCtx.dialog), 2200, 80);
+            await waitForCondition(() => !isElementVisible(inputCtx.dialog), 2000, 20);
         } else {
-            await sleep(250);
+            await sleep(60);
         }
 
         return { ok: true };
     }
 
+    async function executeRenameForChat(
+        chatId,
+        convEl,
+        newTitle,
+        { allowScrollSearch = false, forceUi = false, allowUi = true, sidebarMap = null } = {}
+    ) {
+        const canonical = canonicalChatId(chatId);
+
+        if (!forceUi && state.rpcTemplate?.rpcId) {
+            const rpcRes = await execRpcRenameOnPage(canonical, newTitle);
+            if (rpcRes.ok) {
+                if (convEl) updateSidebarTitleDom(convEl, newTitle);
+                return { ok: true, method: 'rpc' };
+            }
+            if (
+                rpcRes.reason === 'rpc_error' ||
+                rpcRes.reason === 'bad_template' ||
+                rpcRes.reason === 'unexpected_response'
+            ) {
+                state.rpcTemplate = null;
+                saveRpcTemplate(null);
+            }
+            if (!rpcRes.shouldFallback) {
+                return { ok: false, reason: rpcRes.reason, message: '重命名请求被限流，请稍后再试。' };
+            }
+            if (!allowUi) {
+                return { ok: false, reason: 'needs_ui_fallback', needsUiFallback: true };
+            }
+        } else if (!allowUi) {
+            return { ok: false, reason: 'needs_ui_fallback', needsUiFallback: true };
+        }
+
+        await ensureSidebarExpanded();
+        let targetEl = convEl || sidebarMap?.get(canonical) || findConversationElement(canonical, { allowFirstFallback: false });
+        if (!targetEl && allowScrollSearch) {
+            targetEl = await findConversationWithScroll(canonical);
+        }
+        if (!targetEl) {
+            return {
+                ok: false,
+                reason: 'not_found',
+                message: '未在左侧边栏找到对应对话，请展开或滚动侧边栏后重试。',
+            };
+        }
+
+        postPageBridge('SET_RENAME_HINT', { chatId: canonical, newTitle });
+        try {
+            const uiRes = await performUiRename(targetEl, newTitle);
+            return uiRes.ok ? { ...uiRes, method: 'ui' } : uiRes;
+        } finally {
+            postPageBridge('CLEAR_RENAME_HINT');
+        }
+    }
+
+    function resolveTargetChatContext(
+        chatId,
+        { allowFirstFallback = false, allowScrollSearch = false, sidebarMap = null, chatsMap = null } = {}
+    ) {
+        const canonical = canonicalChatId(chatId);
+        let convEl = sidebarMap?.get(canonical) || findConversationElement(canonical, { allowFirstFallback });
+        let title = convEl ? extractCleanTitle(convEl) : '';
+        if (!title && chatsMap?.[canonical]?.title) {
+            title = chatsMap[canonical].title;
+        }
+        if (!title && state.capturedMeta.get(canonical)?.title) {
+            title = state.capturedMeta.get(canonical).title;
+        }
+        return { canonical, convEl, title, allowScrollSearch };
+    }
+
+    async function persistRenameOutcome(record, { markProcessed = false, unmarkProcessed = false }, batchContext = null) {
+        const id = record.id;
+        if (markProcessed) {
+            state.processedIds.add(id);
+        } else if (unmarkProcessed) {
+            state.processedIds.delete(id);
+        }
+
+        if (batchContext) {
+            const prev = batchContext.chatsMap[id] || {};
+            batchContext.chatsMap[id] = { ...prev, ...record };
+            const prevPending = batchContext.pendingUpserts.get(id) || {};
+            batchContext.pendingUpserts.set(id, { ...prevPending, ...record });
+            if (markProcessed) {
+                batchContext.pendingProcessed.add(id);
+                batchContext.pendingUnprocessed.delete(id);
+            } else if (unmarkProcessed) {
+                batchContext.pendingUnprocessed.add(id);
+                batchContext.pendingProcessed.delete(id);
+            }
+            return;
+        }
+
+        if (markProcessed) {
+            await markChatProcessed(id);
+        } else if (unmarkProcessed) {
+            await sendRuntimeMessage({ type: 'UNMARK_PROCESSED', ids: [id] });
+        }
+        await sendRuntimeMessage({ type: 'UPSERT_CHATS', records: [record] });
+        scheduleSync(400);
+    }
+
     async function renameConversationWithTimestamp(
         chatId,
-        { manual = false, allowFirstFallback = false, tag = undefined, position = undefined, forceReapply = false, allowScrollSearch = false } = {}
+        {
+            manual = false,
+            allowFirstFallback = false,
+            tag = undefined,
+            position = undefined,
+            forceReapply = false,
+            allowScrollSearch = false,
+            batchContext = null,
+            sidebarMap = null,
+            allowUi = true,
+        } = {}
     ) {
-        if (state.isRenaming) {
+        if (!batchContext && state.isRenaming) {
             if (manual) showToast('正在处理重命名，请稍候…', 'info');
             return { ok: false, reason: 'busy' };
         }
@@ -803,20 +1084,33 @@
             return { ok: false, reason: 'no_chat_id' };
         }
 
-        state.isRenaming = true;
+        const manageLock = !batchContext;
+        if (manageLock) state.isRenaming = true;
         try {
-            await ensureSidebarExpanded();
-            let convEl = findConversationElement(chatId, { allowFirstFallback });
-            if (!convEl && allowScrollSearch) {
-                convEl = await findConversationWithScroll(chatId);
+            const chatsMap = batchContext?.chatsMap || (await getChatsMap());
+            let { canonical, convEl, title: originalTitle } = resolveTargetChatContext(chatId, {
+                allowFirstFallback,
+                allowScrollSearch,
+                sidebarMap,
+                chatsMap,
+            });
+
+            if (!convEl && !originalTitle && allowUi) {
+                await ensureSidebarExpanded();
+                convEl = findConversationElement(canonical, { allowFirstFallback });
+                if (!convEl && allowScrollSearch) {
+                    convEl = await findConversationWithScroll(canonical);
+                }
+                if (convEl) {
+                    originalTitle = extractCleanTitle(convEl);
+                }
             }
-            if (!convEl) {
+
+            if (!originalTitle && !convEl) {
                 const msg = '未在左侧边栏找到对应对话，请展开或滚动侧边栏后重试。';
                 if (manual) showToast(msg, 'error');
                 return { ok: false, reason: 'not_found' };
             }
-
-            const originalTitle = extractCleanTitle(convEl);
             if (!originalTitle || PLACEHOLDER_TITLES.has(originalTitle.toLowerCase())) {
                 if (manual) showToast('对话标题尚未生成，请稍等几秒后再试。', 'warn');
                 return { ok: false, reason: 'placeholder_title' };
@@ -824,62 +1118,83 @@
 
             const alreadyHasTs = hasTimestamp(originalTitle, state.settings);
             if (alreadyHasTs && !forceReapply) {
-                await markChatProcessed(chatId);
-                state.processedIds.add(canonicalChatId(chatId));
+                state.processedIds.add(canonical);
+                if (batchContext) {
+                    batchContext.pendingProcessed.add(canonical);
+                } else {
+                    await markChatProcessed(canonical);
+                }
                 if (manual) showToast(`当前标题已包含时间戳：${originalTitle}`, 'info');
                 return { ok: true, skipped: true };
             }
 
-            const { ts, source } = await resolveTimestampForChat(chatId);
+            const { ts, source } = await resolveTimestampForChat(canonical, chatsMap);
+            const isLocalTagMode = state.settings.tagSyncMode === 'local_only';
+            const cleanExplicitTag = tag !== undefined ? String(tag || '').trim() : undefined;
+
             const newTitle = buildFormattedTitle({
                 rawTitle: originalTitle,
                 timestampMs: ts,
                 settings: state.settings,
-                tag,
+                tag: isLocalTagMode ? '' : cleanExplicitTag,
                 position,
                 includeTimestamp: true,
-                preserveExistingTags: tag === undefined,
+                preserveExistingTags: isLocalTagMode ? true : cleanExplicitTag === undefined,
             });
 
             if (newTitle === originalTitle) {
                 return { ok: true, skipped: true };
             }
 
-            const res = await performUiRename(convEl, newTitle);
+            const res = await executeRenameForChat(canonical, convEl, newTitle, {
+                allowScrollSearch,
+                allowUi,
+                sidebarMap,
+            });
             if (!res.ok) {
-                if (manual) showToast(res.message, 'error');
+                if (manual && res.message) showToast(res.message, 'error');
                 return res;
             }
 
-            await markChatProcessed(chatId);
-            state.processedIds.add(canonicalChatId(chatId));
-            await sendRuntimeMessage({
-                type: 'UPSERT_CHATS',
-                records: [
-                    {
-                        id: canonicalChatId(chatId),
-                        title: newTitle,
-                        lastRename: { before: originalTitle, after: newTitle, at: Date.now() },
-                    },
-                ],
-            });
-            scheduleSync(400);
+            const record = {
+                id: canonical,
+                title: newTitle,
+                lastRename: { before: originalTitle, after: newTitle, at: Date.now() },
+            };
+            if (isLocalTagMode) {
+                const desiredLocalTag =
+                    cleanExplicitTag !== undefined ? cleanExplicitTag : String(state.settings.defaultTag || '').trim();
+                if (desiredLocalTag && chatsMap[canonical]?.localTags === undefined) {
+                    record.localTags = [desiredLocalTag];
+                }
+            } else if (cleanExplicitTag !== undefined) {
+                record.localTags = null;
+            }
+
+            await persistRenameOutcome(record, { markProcessed: true }, batchContext);
             if (manual) showToast(`已重命名（${source}）：${newTitle}`, 'success', 3600);
-            return { ok: true, newTitle };
+            return { ok: true, newTitle, method: res.method };
         } catch (err) {
             warn('重命名失败:', err);
             if (manual) showToast(`添加时间戳失败：${err.message || '未知错误'}`, 'error');
             return { ok: false, reason: 'exception' };
         } finally {
-            state.isRenaming = false;
+            if (manageLock) state.isRenaming = false;
         }
     }
 
     async function removeTimestampFromChat(
         chatId,
-        { manual = false, alsoRemoveTags = false, allowScrollSearch = false } = {}
+        {
+            manual = false,
+            alsoRemoveTags = false,
+            allowScrollSearch = false,
+            batchContext = null,
+            sidebarMap = null,
+            allowUi = true,
+        } = {}
     ) {
-        if (state.isRenaming) {
+        if (!batchContext && state.isRenaming) {
             if (manual) showToast('正在处理重命名，请稍候…', 'info');
             return { ok: false, reason: 'busy' };
         }
@@ -888,24 +1203,35 @@
             return { ok: false, reason: 'no_chat_id' };
         }
 
-        state.isRenaming = true;
+        const manageLock = !batchContext;
+        if (manageLock) state.isRenaming = true;
         try {
-            await ensureSidebarExpanded();
-            let convEl = findConversationElement(chatId, { allowFirstFallback: false });
-            if (!convEl && allowScrollSearch) {
-                convEl = await findConversationWithScroll(chatId);
+            const chatsMap = batchContext?.chatsMap || (await getChatsMap());
+            let { canonical, convEl, title: currentTitle } = resolveTargetChatContext(chatId, {
+                allowFirstFallback: false,
+                allowScrollSearch,
+                sidebarMap,
+                chatsMap,
+            });
+
+            if (!convEl && !currentTitle && allowUi) {
+                await ensureSidebarExpanded();
+                convEl = findConversationElement(canonical, { allowFirstFallback: false });
+                if (!convEl && allowScrollSearch) {
+                    convEl = await findConversationWithScroll(canonical);
+                }
+                if (convEl) {
+                    currentTitle = extractCleanTitle(convEl);
+                }
             }
-            if (!convEl) {
+
+            if (!convEl && !currentTitle) {
                 if (manual) showToast('未在左侧边栏找到对应对话。', 'error');
                 return { ok: false, reason: 'not_found' };
             }
-
-            const currentTitle = extractCleanTitle(convEl);
             if (!currentTitle) return { ok: false, reason: 'empty_title' };
 
-            const storedChats = await getChatsMap();
-            const stored = storedChats[canonicalChatId(chatId)];
-
+            const stored = chatsMap[canonical];
             let nextTitle = alsoRemoveTags
                 ? stripTimestampAndTags(currentTitle, state.settings)
                 : stripTimestamp(currentTitle, state.settings);
@@ -914,15 +1240,13 @@
             if (
                 stored?.lastRename?.after === currentTitle &&
                 stored?.lastRename?.before &&
-                (!hasTimestamp(stored.lastRename.before, state.settings))
+                !hasTimestamp(stored.lastRename.before, state.settings)
             ) {
-                if (alsoRemoveTags || extractCleanTitle(convEl) === currentTitle) {
-                    const beforeMeta = parseTitleMeta(stored.lastRename.before, state.settings);
-                    if (alsoRemoveTags) {
-                        nextTitle = beforeMeta.cleanTitle || stored.lastRename.before;
-                    } else if (!hasTimestamp(currentTitle, state.settings)) {
-                        nextTitle = stored.lastRename.before;
-                    }
+                const beforeMeta = parseTitleMeta(stored.lastRename.before, state.settings);
+                if (alsoRemoveTags) {
+                    nextTitle = beforeMeta.cleanTitle || stored.lastRename.before;
+                } else if (!hasTimestamp(currentTitle, state.settings)) {
+                    nextTitle = stored.lastRename.before;
                 }
             }
 
@@ -931,51 +1255,89 @@
                 return { ok: true, skipped: true };
             }
 
-            const res = await performUiRename(convEl, nextTitle);
+            const res = await executeRenameForChat(canonical, convEl, nextTitle, {
+                allowScrollSearch,
+                allowUi,
+                sidebarMap,
+            });
             if (!res.ok) {
-                if (manual) showToast(res.message, 'error');
+                if (manual && res.message) showToast(res.message, 'error');
                 return res;
             }
 
-            const canonical = canonicalChatId(chatId);
-            state.processedIds.delete(canonical);
-            await sendRuntimeMessage({ type: 'UNMARK_PROCESSED', ids: [canonical] });
-            await sendRuntimeMessage({
-                type: 'UPSERT_CHATS',
-                records: [{ id: canonical, title: nextTitle, lastRename: null }],
-            });
-            scheduleSync(400);
+            const record = { id: canonical, title: nextTitle, lastRename: null };
+            if (alsoRemoveTags) {
+                record.localTags = null;
+            }
+            await persistRenameOutcome(record, { unmarkProcessed: true }, batchContext);
             if (manual) showToast(`已移除时间戳：${nextTitle}`, 'success');
-            return { ok: true, newTitle: nextTitle };
+            return { ok: true, newTitle: nextTitle, method: res.method };
         } catch (err) {
             warn('移除时间戳失败:', err);
             if (manual) showToast(`移除时间戳失败：${err.message || '未知错误'}`, 'error');
             return { ok: false, reason: 'exception' };
         } finally {
-            state.isRenaming = false;
+            if (manageLock) state.isRenaming = false;
         }
     }
 
-    async function setChatTagOnPage(chatId, { tag = '', position = undefined, manual = false, allowScrollSearch = false } = {}) {
-        if (state.isRenaming) return { ok: false, reason: 'busy' };
+    async function setChatTagOnPage(
+        chatId,
+        {
+            tag = '',
+            position = undefined,
+            manual = false,
+            allowScrollSearch = false,
+            batchContext = null,
+            sidebarMap = null,
+            allowUi = true,
+        } = {}
+    ) {
+        if (!batchContext && state.isRenaming) return { ok: false, reason: 'busy' };
         if (!chatId) return { ok: false, reason: 'no_chat_id' };
 
-        state.isRenaming = true;
-        try {
-            await ensureSidebarExpanded();
-            let convEl = findConversationElement(chatId, { allowFirstFallback: false });
-            if (!convEl && allowScrollSearch) {
-                convEl = await findConversationWithScroll(chatId);
+        const canonical = canonicalChatId(chatId);
+        const cleanTag = String(tag || '').trim();
+
+        // 选项 C：仅本地标签模式，直接写本地记录，无需修改 Gemini 标题
+        if (state.settings.tagSyncMode === 'local_only') {
+            const nextLocalTags = cleanTag ? [cleanTag] : [];
+            await persistRenameOutcome({ id: canonical, localTags: nextLocalTags }, {}, batchContext);
+            if (manual) {
+                showToast(cleanTag ? `已本地标记「${cleanTag}」` : '已清除本地标签', 'success');
             }
-            if (!convEl) {
+            return { ok: true, method: 'local' };
+        }
+
+        const manageLock = !batchContext;
+        if (manageLock) state.isRenaming = true;
+        try {
+            const chatsMap = batchContext?.chatsMap || (await getChatsMap());
+            let { convEl, title: currentTitle } = resolveTargetChatContext(canonical, {
+                allowFirstFallback: false,
+                allowScrollSearch,
+                sidebarMap,
+                chatsMap,
+            });
+
+            if (!convEl && !currentTitle && allowUi) {
+                await ensureSidebarExpanded();
+                convEl = findConversationElement(canonical, { allowFirstFallback: false });
+                if (!convEl && allowScrollSearch) {
+                    convEl = await findConversationWithScroll(canonical);
+                }
+                if (convEl) {
+                    currentTitle = extractCleanTitle(convEl);
+                }
+            }
+
+            if (!convEl && !currentTitle) {
                 if (manual) showToast('未在左侧边栏找到对应对话。', 'error');
                 return { ok: false, reason: 'not_found' };
             }
 
-            const currentTitle = extractCleanTitle(convEl);
             const meta = parseTitleMeta(currentTitle, state.settings);
             const pos = position || state.settings.position || 'prefix';
-            const cleanTag = String(tag || '').trim();
             const tagPart = cleanTag ? formatTag(cleanTag, state.settings.tagStyle) : '';
 
             let nextTitle = '';
@@ -996,24 +1358,24 @@
                 return { ok: true, skipped: true };
             }
 
-            const res = await performUiRename(convEl, nextTitle);
+            const res = await executeRenameForChat(canonical, convEl, nextTitle, {
+                allowScrollSearch,
+                allowUi,
+                sidebarMap,
+            });
             if (!res.ok) {
-                if (manual) showToast(res.message, 'error');
+                if (manual && res.message) showToast(res.message, 'error');
                 return res;
             }
 
-            await sendRuntimeMessage({
-                type: 'UPSERT_CHATS',
-                records: [{ id: canonicalChatId(chatId), title: nextTitle }],
-            });
-            scheduleSync(400);
+            await persistRenameOutcome({ id: canonical, title: nextTitle, localTags: null }, {}, batchContext);
             if (manual) showToast(`已更新标签：${nextTitle}`, 'success');
-            return { ok: true, newTitle: nextTitle };
+            return { ok: true, newTitle: nextTitle, method: res.method };
         } catch (err) {
             warn('设置标签失败:', err);
             return { ok: false, reason: 'exception' };
         } finally {
-            state.isRenaming = false;
+            if (manageLock) state.isRenaming = false;
         }
     }
 
@@ -1111,6 +1473,27 @@
         return { ok: true, succeeded, failed, total, cancelled };
     }
 
+    async function flushBatchContext(batchContext) {
+        if (!batchContext) return;
+        const processed = Array.from(batchContext.pendingProcessed);
+        const unprocessed = Array.from(batchContext.pendingUnprocessed);
+        const upserts = Array.from(batchContext.pendingUpserts.values());
+
+        batchContext.pendingProcessed.clear();
+        batchContext.pendingUnprocessed.clear();
+        batchContext.pendingUpserts.clear();
+
+        if (processed.length > 0) {
+            await sendRuntimeMessage({ type: 'MARK_PROCESSED', ids: processed });
+        }
+        if (unprocessed.length > 0) {
+            await sendRuntimeMessage({ type: 'UNMARK_PROCESSED', ids: unprocessed });
+        }
+        if (upserts.length > 0) {
+            await sendRuntimeMessage({ type: 'UPSERT_CHATS', records: upserts });
+        }
+    }
+
     async function runBatchOperation({
         action,
         chatIds = [],
@@ -1121,14 +1504,15 @@
         forceReapply = false,
         jobId = `job_${Date.now()}`,
     }) {
-        if (state.batchState.running) {
+        if (state.batchState.running || state.isRenaming) {
             showToast('已有批量任务正在运行，请稍候或先停止。', 'warn');
             return { ok: false, reason: 'batch_busy' };
         }
 
         state.batchState = { running: true, cancelled: false, jobId };
+        let batchContext = null;
         try {
-            let targets = (chatIds || []).map(canonicalChatId).filter(Boolean);
+            let targets = Array.from(new Set((chatIds || []).map(canonicalChatId).filter(Boolean)));
 
             if (scope === 'untimestamped') {
                 await ensureSidebarExpanded();
@@ -1153,60 +1537,181 @@
                 return await hydrateChatsFromSidebar(targets, jobId);
             }
 
+            const chatsMap = await getChatsMap();
+            batchContext = {
+                chatsMap,
+                pendingUpserts: new Map(),
+                pendingProcessed: new Set(),
+                pendingUnprocessed: new Set(),
+            };
+
+            const sidebarMap = buildSidebarElementsMap();
+            const isLocalTagOnly = action === 'set_tag' && state.settings.tagSyncMode === 'local_only';
+
+            if (!isLocalTagOnly) {
+                const needDomScan =
+                    !state.rpcTemplate?.rpcId ||
+                    targets.some((id) => !sidebarMap.has(id) && !chatsMap[id]?.title && !state.capturedMeta.get(id)?.title);
+                if (needDomScan) {
+                    await ensureSidebarExpanded();
+                    await collectMissingSidebarElements(sidebarMap, targets);
+                }
+                // 按侧边栏 DOM 顺序优先排列，减少滚动跳跃
+                const domIndex = new Map();
+                let idx = 0;
+                for (const id of sidebarMap.keys()) {
+                    domIndex.set(id, idx++);
+                }
+                targets.sort((a, b) => {
+                    const ia = domIndex.has(a) ? domIndex.get(a) : Number.MAX_SAFE_INTEGER;
+                    const ib = domIndex.has(b) ? domIndex.get(b) : Number.MAX_SAFE_INTEGER;
+                    return ia - ib;
+                });
+            }
+
             let succeeded = 0;
             let skipped = 0;
             let failed = 0;
+            let completed = 0;
             const total = targets.length;
+            let lastProgressAt = 0;
 
-            for (let i = 0; i < total; i++) {
-                if (state.batchState.cancelled) break;
-                const id = targets[i];
-
+            const reportProgress = (currentChatId, force = false) => {
+                const now = Date.now();
+                if (!force && now - lastProgressAt < 80 && completed < total) return;
+                lastProgressAt = now;
                 emitBatchProgress({
                     jobId,
                     action,
-                    current: i + 1,
+                    current: Math.min(total, completed),
                     total,
                     succeeded,
                     skipped,
                     failed,
                     done: false,
-                    currentChatId: id,
+                    currentChatId,
                 });
+            };
 
-                let res;
+            const runOne = async (id, { allowUi, allowScrollSearch }) => {
                 if (action === 'add_timestamp') {
-                    res = await renameConversationWithTimestamp(id, {
+                    return renameConversationWithTimestamp(id, {
                         manual: false,
                         tag,
                         position,
                         forceReapply,
-                        allowScrollSearch: true,
+                        allowScrollSearch,
+                        batchContext,
+                        sidebarMap,
+                        allowUi,
                     });
-                } else if (action === 'remove_timestamp') {
-                    res = await removeTimestampFromChat(id, {
+                }
+                if (action === 'remove_timestamp') {
+                    return removeTimestampFromChat(id, {
                         manual: false,
                         alsoRemoveTags,
-                        allowScrollSearch: true,
+                        allowScrollSearch,
+                        batchContext,
+                        sidebarMap,
+                        allowUi,
                     });
-                } else if (action === 'set_tag') {
-                    res = await setChatTagOnPage(id, {
+                }
+                if (action === 'set_tag') {
+                    return setChatTagOnPage(id, {
                         tag,
                         position,
                         manual: false,
-                        allowScrollSearch: true,
+                        allowScrollSearch,
+                        batchContext,
+                        sidebarMap,
+                        allowUi,
                     });
                 }
+                return { ok: false, reason: 'unknown_action' };
+            };
 
+            const recordResult = (res, id) => {
+                completed++;
                 if (res?.ok && res.skipped) skipped++;
                 else if (res?.ok) succeeded++;
                 else failed++;
+                reportProgress(id);
+            };
 
-                await sleep(320);
+            if (isLocalTagOnly) {
+                for (let i = 0; i < total; i++) {
+                    if (state.batchState.cancelled) break;
+                    const id = targets[i];
+                    const res = await runOne(id, { allowUi: false, allowScrollSearch: false });
+                    recordResult(res, id);
+                }
+            } else {
+                let cursor = 0;
+
+                // 若尚未学习到 RPC 模板，先串行跑前几条直到通过 UI 学习成功
+                while (cursor < total && !state.batchState.cancelled && !state.rpcTemplate?.rpcId) {
+                    const id = targets[cursor++];
+                    const res = await runOne(id, { allowUi: true, allowScrollSearch: true });
+                    recordResult(res, id);
+                    if (cursor < total && !state.rpcTemplate?.rpcId) {
+                        await sleep(30);
+                    }
+                }
+
+                // 若已有 RPC 模板且还有剩余条目，先用第 1 条探测模板是否仍有效（无效则自动 UI 重学）
+                if (cursor < total && !state.batchState.cancelled && state.rpcTemplate?.rpcId) {
+                    const probeId = targets[cursor++];
+                    const probeRes = await runOne(probeId, { allowUi: true, allowScrollSearch: true });
+                    recordResult(probeRes, probeId);
+                }
+
+                // 剩余条目走并发 RPC 通道，RPC 失败的进入 UI 兜底队列串行处理
+                const uiFallbackIds = [];
+                if (cursor < total && !state.batchState.cancelled) {
+                    if (state.rpcTemplate?.rpcId) {
+                        const RPC_CONCURRENCY = 4;
+                        const remaining = targets.slice(cursor);
+                        let nextIdx = 0;
+
+                        const worker = async () => {
+                            while (!state.batchState.cancelled) {
+                                const myIdx = nextIdx++;
+                                if (myIdx >= remaining.length) return;
+                                const id = remaining[myIdx];
+                                const res = await runOne(id, { allowUi: false, allowScrollSearch: false });
+                                if (res?.needsUiFallback) {
+                                    uiFallbackIds.push(id);
+                                } else {
+                                    recordResult(res, id);
+                                }
+                            }
+                        };
+
+                        const workerCount = Math.min(RPC_CONCURRENCY, remaining.length);
+                        await Promise.all(Array.from({ length: workerCount }, () => worker()));
+                    } else {
+                        for (; cursor < total && !state.batchState.cancelled; cursor++) {
+                            uiFallbackIds.push(targets[cursor]);
+                        }
+                    }
+                }
+
+                if (uiFallbackIds.length > 0 && !state.batchState.cancelled) {
+                    await ensureSidebarExpanded();
+                    await collectMissingSidebarElements(sidebarMap, uiFallbackIds);
+                    for (const id of uiFallbackIds) {
+                        if (state.batchState.cancelled) break;
+                        const res = await runOne(id, { allowUi: true, allowScrollSearch: true });
+                        recordResult(res, id);
+                        await sleep(30);
+                    }
+                }
             }
 
+            await flushBatchContext(batchContext);
+
             const cancelled = state.batchState.cancelled;
-            await syncVisibleChatsToStorage();
+            scheduleSync(500);
             emitBatchProgress({
                 jobId,
                 action,
@@ -1225,6 +1730,7 @@
             );
             return { ok: true, total, succeeded, skipped, failed, cancelled };
         } finally {
+            await flushBatchContext(batchContext);
             state.batchState.running = false;
             state.batchState.cancelled = false;
         }
@@ -1484,6 +1990,9 @@
                 const list = changes[STORAGE_KEYS.PROCESSED_IDS].newValue || [];
                 state.processedIds = new Set(list.map(canonicalChatId));
             }
+            if (changes[STORAGE_KEYS.RPC_TEMPLATE]) {
+                state.rpcTemplate = changes[STORAGE_KEYS.RPC_TEMPLATE].newValue || null;
+            }
         });
     }
 
@@ -1496,9 +2005,14 @@
         bindExtensionMessages();
         bindUiAndRouteTrackers();
 
-        const [settings, processed] = await Promise.all([getSettings(), getProcessedIds()]);
+        const [settings, processed, rpcTemplate] = await Promise.all([
+            getSettings(),
+            getProcessedIds(),
+            getRpcTemplate(),
+        ]);
         state.settings = settings;
         state.processedIds = new Set(processed.map(canonicalChatId));
+        state.rpcTemplate = rpcTemplate;
 
         syncFloatingBar();
         scanInitialInlineScripts();

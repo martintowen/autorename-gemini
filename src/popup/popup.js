@@ -1,7 +1,7 @@
 (function () {
     'use strict';
 
-    const { FORMAT_PRESETS, TAG_STYLES, POSITION_OPTIONS, DEFAULT_SETTINGS } = globalThis.GeminiExt;
+    const { FORMAT_PRESETS, TAG_STYLES, POSITION_OPTIONS, TAG_SYNC_MODES, DEFAULT_SETTINGS } = globalThis.GeminiExt;
     const { buildFormattedTitle, hasTimestamp, getTagList } = globalThis.GeminiExt.timestamp;
     const { getSettings, saveSettings, getChatsMap } = globalThis.GeminiExt.storage;
 
@@ -23,6 +23,7 @@
         optCustom: document.getElementById('opt-custom'),
         optDefaultTag: document.getElementById('opt-default-tag'),
         optTagStyle: document.getElementById('opt-tag-style'),
+        optTagSyncMode: document.getElementById('opt-tag-sync-mode'),
         newTagInput: document.getElementById('new-tag-input'),
         btnAddTag: document.getElementById('btn-add-tag'),
         tagChips: document.getElementById('tag-chips'),
@@ -120,6 +121,7 @@
             customTemplate: els.optCustom.value || DEFAULT_SETTINGS.customTemplate,
             position: els.optPosition.value || 'prefix',
             tagStyle: els.optTagStyle.value || 'bracket',
+            tagSyncMode: els.optTagSyncMode.value || 'sync_title',
             defaultTag: els.optDefaultTag.value || '',
             stabilizeDelayMs: delay,
         };
@@ -128,11 +130,16 @@
     function updatePreview() {
         const draft = getDraftSettings();
         els.customWrap.style.display = draft.formatKey === 'custom' ? 'flex' : 'none';
-        els.previewText.textContent = buildFormattedTitle({
+        const previewTitle = buildFormattedTitle({
             rawTitle: '量子力学基础介绍',
             timestampMs: Date.now(),
             settings: draft,
+            tag: draft.tagSyncMode === 'local_only' ? '' : undefined,
         });
+        els.previewText.textContent =
+            draft.tagSyncMode === 'local_only' && draft.defaultTag
+                ? `${previewTitle}（本地标签：${draft.defaultTag}）`
+                : previewTitle;
     }
 
     async function persistAllSettings() {
@@ -177,6 +184,12 @@
             opt.textContent = item.label;
             els.optTagStyle.appendChild(opt);
         }
+        for (const [key, item] of Object.entries(TAG_SYNC_MODES)) {
+            const opt = document.createElement('option');
+            opt.value = key;
+            opt.textContent = item.label;
+            els.optTagSyncMode.appendChild(opt);
+        }
 
         currentSettings = await getSettings();
         els.optEnabled.checked = currentSettings.enabled;
@@ -186,6 +199,7 @@
         els.optFormat.value = currentSettings.formatKey;
         els.optPosition.value = currentSettings.position || 'prefix';
         els.optTagStyle.value = currentSettings.tagStyle || 'bracket';
+        els.optTagSyncMode.value = currentSettings.tagSyncMode || 'sync_title';
         els.optCustom.value = currentSettings.customTemplate || DEFAULT_SETTINGS.customTemplate;
         els.optDelay.value = String(currentSettings.stabilizeDelayMs || 2500);
 
@@ -201,6 +215,7 @@
             els.optFormat,
             els.optPosition,
             els.optTagStyle,
+            els.optTagSyncMode,
             els.optDefaultTag,
         ]) {
             input.addEventListener('change', () => {

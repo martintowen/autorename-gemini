@@ -1,7 +1,8 @@
 (function () {
     'use strict';
 
-    const { STORAGE_KEYS, FORMAT_PRESETS, TAG_STYLES, POSITION_OPTIONS, DEFAULT_SETTINGS } = globalThis.GeminiExt;
+    const { STORAGE_KEYS, FORMAT_PRESETS, TAG_STYLES, POSITION_OPTIONS, TAG_SYNC_MODES, DEFAULT_SETTINGS } =
+        globalThis.GeminiExt;
     const {
         escapeRegExp,
         formatShortDate,
@@ -67,6 +68,7 @@
         cfgPosition: document.getElementById('cfg-position'),
         cfgTagStyle: document.getElementById('cfg-tag-style'),
         cfgDefaultTag: document.getElementById('cfg-default-tag'),
+        cfgTagSyncMode: document.getElementById('cfg-tag-sync-mode'),
         cfgCustomWrap: document.getElementById('cfg-custom-wrap'),
         cfgCustomTemplate: document.getElementById('cfg-custom-template'),
         cfgPreview: document.getElementById('cfg-preview'),
@@ -668,11 +670,18 @@
         state.settings = settings;
         state.allChats = Object.values(chatsMap).map((c) => {
             const meta = parseTitleMeta(c.title, settings);
+            let tags = meta.tags;
+            if (Array.isArray(c.localTags)) {
+                tags =
+                    settings.tagSyncMode === 'local_only'
+                        ? c.localTags
+                        : Array.from(new Set([...meta.tags, ...c.localTags]));
+            }
             return {
                 ...c,
                 cleanTitle: meta.cleanTitle,
                 hasTimestamp: meta.hasTimestamp,
-                tags: meta.tags,
+                tags,
             };
         });
         renderTable();
@@ -739,15 +748,21 @@
             formatKey: els.cfgFormat.value,
             position: els.cfgPosition.value,
             tagStyle: els.cfgTagStyle.value,
+            tagSyncMode: els.cfgTagSyncMode.value || 'sync_title',
             defaultTag: els.cfgDefaultTag.value,
             customTemplate: els.cfgCustomTemplate.value || DEFAULT_SETTINGS.customTemplate,
         };
         els.cfgCustomWrap.style.display = draft.formatKey === 'custom' ? 'flex' : 'none';
-        els.cfgPreview.textContent = buildFormattedTitle({
+        const previewTitle = buildFormattedTitle({
             rawTitle: '量子力学基础介绍',
             timestampMs: Date.now(),
             settings: draft,
+            tag: draft.tagSyncMode === 'local_only' ? '' : undefined,
         });
+        els.cfgPreview.textContent =
+            draft.tagSyncMode === 'local_only' && draft.defaultTag
+                ? `${previewTitle}（本地标签：${draft.defaultTag}）`
+                : previewTitle;
     }
 
     function renderTagManagerModal() {
@@ -768,6 +783,7 @@
         els.cfgFormat.value = state.settings.formatKey || 'bracket_hm';
         els.cfgPosition.value = state.settings.position || 'prefix';
         els.cfgTagStyle.value = state.settings.tagStyle || 'bracket';
+        els.cfgTagSyncMode.value = state.settings.tagSyncMode || 'sync_title';
         els.cfgDefaultTag.value = tags.includes(state.settings.defaultTag) ? state.settings.defaultTag : '';
         els.cfgCustomTemplate.value = state.settings.customTemplate || DEFAULT_SETTINGS.customTemplate;
 
@@ -801,11 +817,12 @@
             formatKey: els.cfgFormat.value,
             position: els.cfgPosition.value,
             tagStyle: els.cfgTagStyle.value,
+            tagSyncMode: els.cfgTagSyncMode.value || 'sync_title',
             defaultTag: els.cfgDefaultTag.value,
             customTemplate: els.cfgCustomTemplate.value || DEFAULT_SETTINGS.customTemplate,
         });
         updateTagModalPreview();
-        renderTable();
+        await loadData();
     }
 
     async function addCustomTagFromModal() {
@@ -858,6 +875,12 @@
             opt.value = key;
             opt.textContent = item.label;
             els.cfgTagStyle.appendChild(opt);
+        }
+        for (const [key, item] of Object.entries(TAG_SYNC_MODES)) {
+            const opt = document.createElement('option');
+            opt.value = key;
+            opt.textContent = item.label;
+            els.cfgTagSyncMode.appendChild(opt);
         }
 
         els.searchInput.addEventListener('input', () => {
@@ -923,12 +946,22 @@
             });
         });
 
-        els.btnBulkSetTag.addEventListener('click', () => {
+        els.btnBulkSetTag.addEventListener('click', async () => {
             const ids = Array.from(state.selectedIds);
             if (!ids.length) return;
             const tag = els.bulkTagSelect.value;
             if (!tag) {
                 showToast('请先在左侧「操作标签」下拉框选择一个标签');
+                return;
+            }
+            if (state.settings.tagSyncMode === 'local_only') {
+                await sendRuntimeMessage({
+                    type: 'UPSERT_CHATS',
+                    records: ids.map((id) => ({ id, localTags: [tag] })),
+                });
+                state.selectedIds.clear();
+                await loadData();
+                showToast(`已为 ${ids.length} 条对话本地设置标签「${tag}」`);
                 return;
             }
             runBatchInGeminiTab({
@@ -938,9 +971,19 @@
             });
         });
 
-        els.btnBulkClearTags.addEventListener('click', () => {
+        els.btnBulkClearTags.addEventListener('click', async () => {
             const ids = Array.from(state.selectedIds);
             if (!ids.length) return;
+            if (state.settings.tagSyncMode === 'local_only') {
+                await sendRuntimeMessage({
+                    type: 'UPSERT_CHATS',
+                    records: ids.map((id) => ({ id, localTags: [] })),
+                });
+                state.selectedIds.clear();
+                await loadData();
+                showToast(`已清除 ${ids.length} 条对话的本地标签`);
+                return;
+            }
             runBatchInGeminiTab({
                 action: 'set_tag',
                 chatIds: ids,
@@ -1015,7 +1058,7 @@
         els.tagModalBackdrop.addEventListener('click', (e) => {
             if (e.target === els.tagModalBackdrop) els.tagModalBackdrop.style.display = 'none';
         });
-        for (const el of [els.cfgFormat, els.cfgPosition, els.cfgTagStyle, els.cfgDefaultTag]) {
+        for (const el of [els.cfgFormat, els.cfgPosition, els.cfgTagStyle, els.cfgTagSyncMode, els.cfgDefaultTag]) {
             el.addEventListener('change', persistModalSettings);
         }
         els.cfgCustomTemplate.addEventListener('input', persistModalSettings);
