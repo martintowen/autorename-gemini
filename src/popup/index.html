@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Gemini Chat Manager</title>
+    <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+    <header class="header">
+        <div class="brand">
+            <img src="../../icons/icon48.png" alt="Logo" class="logo" />
+            <div>
+                <h1>Gemini Chat Manager</h1>
+                <div class="stats" id="stats-line">正在读取统计…</div>
+            </div>
+        </div>
+    </header>
+
+    <section class="actions">
+        <button id="btn-open-dashboard" class="btn btn-primary">📋 打开对话管理与导出面板</button>
+        <div class="action-row">
+            <button id="btn-rename-current" class="btn btn-secondary">🕒 补加当前时间戳</button>
+            <button id="btn-sync-now" class="btn btn-secondary">🔄 同步列表</button>
+        </div>
+        <div id="status-msg" class="status-msg"></div>
+    </section>
+
+    <section class="card">
+        <label class="toggle-row">
+            <input type="checkbox" id="opt-enabled" />
+            <span>开启新对话自动添加时间戳</span>
+        </label>
+        <label class="toggle-row">
+            <input type="checkbox" id="opt-prefer-captured" />
+            <span>优先使用捕获的真实创建时间</span>
+        </label>
+        <label class="toggle-row">
+            <input type="checkbox" id="opt-hide-archived" />
+            <span>在 Gemini 侧边栏隐藏已归档对话</span>
+        </label>
+        <label class="toggle-row">
+            <input type="checkbox" id="opt-floating" />
+            <span>显示页面右下角快捷悬浮栏</span>
+        </label>
+        <label class="toggle-row">
+            <input type="checkbox" id="opt-debug" />
+            <span>输出调试日志到控制台</span>
+        </label>
+    </section>
+
+    <section class="card">
+        <label class="field">
+            <span>时间戳格式</span>
+            <select id="opt-format"></select>
+        </label>
+        <label class="field" id="custom-wrap" style="display: none;">
+            <span>自定义模板（YYYY/YY/MM/DD/HH/mm/ss）</span>
+            <input type="text" id="opt-custom" placeholder="[YYYY/MM/DD HH:mm] " />
+        </label>
+        <div class="preview">预览：<code id="preview-text"></code></div>
+        <label class="field">
+            <span>标题稳定等待时间（毫秒）</span>
+            <input type="number" id="opt-delay" min="500" max="15000" step="500" />
+        </label>
+    </section>
+
+    <script src="../shared/constants.js"></script>
+    <script src="../shared/timestamp.js"></script>
+    <script src="../shared/storage.js"></script>
+    <script src="popup.js"></script>
+</body>
+</html>

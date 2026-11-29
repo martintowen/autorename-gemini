@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Browse Gemini Chats — Gemini Chat Manager</title>
+    <link rel="stylesheet" href="dashboard.css" />
+</head>
+<body>
+    <header class="topbar">
+        <div class="topbar-left">
+            <button id="btn-theme" class="icon-btn" title="切换浅色/深色主题">☀️</button>
+            <img src="../../icons/icon48.png" alt="Logo" class="brand-logo" />
+            <h1 class="brand-title">Browse Gemini Chats</h1>
+            <span class="version-badge">v2.0.0</span>
+        </div>
+
+        <div class="topbar-center">
+            <input
+                type="search"
+                id="search-input"
+                class="search-input"
+                placeholder="Search chats... (搜索标题、ID 或已同步的对话内容)"
+                autocomplete="off"
+            />
+        </div>
+
+        <div class="topbar-right">
+            <label class="format-label">
+                <span>Format:</span>
+                <select id="export-format" class="select-input">
+                    <option value="markdown">Markdown</option>
+                    <option value="text" selected>Plain Text</option>
+                    <option value="json">JSON</option>
+                    <option value="html">HTML</option>
+                </select>
+            </label>
+
+            <label class="check-opt"><input type="checkbox" id="opt-chat" checked /> <span>Chat</span></label>
+            <label class="check-opt"><input type="checkbox" id="opt-thinking" /> <span>Thinking</span></label>
+            <label class="check-opt"><input type="checkbox" id="opt-metadata" /> <span>Metadata</span></label>
+
+            <button id="btn-export-all" class="btn-primary">Export All</button>
+            <span id="showing-count" class="showing-count">Showing 0 of 0</span>
+        </div>
+    </header>
+
+    <section class="subbar">
+        <div class="filter-tabs" id="filter-tabs">
+            <button class="tab-btn active" data-filter="all">全部 <span class="tab-count" id="count-all">0</span></button>
+            <button class="tab-btn" data-filter="active">未归档 <span class="tab-count" id="count-active">0</span></button>
+            <button class="tab-btn" data-filter="archived">已归档 <span class="tab-count" id="count-archived">0</span></button>
+            <button class="tab-btn" data-filter="untimestamped">未加时间戳 <span class="tab-count" id="count-untimestamped">0</span></button>
+        </div>
+
+        <div class="subbar-actions">
+            <div id="bulk-actions" class="bulk-actions" style="display: none;">
+                <span id="selected-label" class="selected-label">已选 0 项</span>
+                <button id="btn-bulk-archive" class="btn-ghost">📦 归档选中</button>
+                <button id="btn-bulk-unarchive" class="btn-ghost">📂 取消归档</button>
+                <button id="btn-bulk-delete" class="btn-ghost btn-danger">🗑️ 移除记录</button>
+            </div>
+            <button id="btn-sync-tabs" class="btn-ghost">🔄 从 Gemini 页面同步</button>
+        </div>
+    </section>
+
+    <main class="table-wrap">
+        <table class="chat-table">
+            <thead>
+                <tr>
+                    <th class="col-title sortable" data-sort="title">TITLE <span class="sort-arrow"></span></th>
+                    <th class="col-date sortable" data-sort="createdAt">CREATED <span class="sort-arrow"></span></th>
+                    <th class="col-date sortable" data-sort="updatedAt">UPDATED <span class="sort-arrow">↓</span></th>
+                    <th class="col-actions">ACTIONS</th>
+                    <th class="col-check">
+                        <input type="checkbox" id="select-all-checkbox" title="全选当前列表" />
+                    </th>
+                </tr>
+            </thead>
+            <tbody id="chat-tbody"></tbody>
+        </table>
+        <div id="empty-state" class="empty-state" style="display: none;">
+            <p class="empty-title">暂无匹配的对话记录</p>
+            <p class="empty-desc">
+                请打开 <a href="https://gemini.google.com/" target="_blank" rel="noreferrer">gemini.google.com</a>
+                浏览或滚动左侧对话列表，扩展会自动抓取标题、真实时间戳与正文内容。
+            </p>
+        </div>
+    </main>
+
+    <!-- View Preview Modal -->
+    <div id="view-modal-backdrop" class="modal-backdrop" style="display: none;">
+        <div class="modal-card" role="dialog" aria-modal="true">
+            <div class="modal-header">
+                <div class="modal-title-wrap">
+                    <h2 id="modal-chat-title">对话详情</h2>
+                    <div id="modal-chat-meta" class="modal-meta"></div>
+                </div>
+                <div class="modal-header-actions">
+                    <a id="modal-open-link" class="btn-ghost" target="_blank" rel="noreferrer">在 Gemini 中打开 ↗</a>
+                    <button id="modal-export-btn" class="btn-primary">Export</button>
+                    <button id="modal-close-btn" class="icon-btn" title="关闭">✕</button>
+                </div>
+            </div>
+            <div id="modal-messages" class="modal-body"></div>
+        </div>
+    </div>
+
+    <div id="toast-bar" class="toast-bar"></div>
+
+    <script src="../shared/constants.js"></script>
+    <script src="../shared/timestamp.js"></script>
+    <script src="../shared/storage.js"></script>
+    <script src="../shared/exporter.js"></script>
+    <script src="../shared/zip.js"></script>
+    <script src="dashboard.js"></script>
+</body>
+</html>
