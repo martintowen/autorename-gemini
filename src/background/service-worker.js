@@ -37,15 +37,15 @@ importScripts('../shared/constants.js', '../shared/timestamp.js', '../shared/sto
             return true;
         }
 
-        if (msg.type === 'SET_ARCHIVED') {
-            enqueueWrite(() => storage.setChatArchived(msg.ids, Boolean(msg.archived)))
-                .then((archivedIds) => sendResponse({ ok: true, archivedIds }))
+        if (msg.type === 'DELETE_CHATS') {
+            enqueueWrite(() => storage.deleteChats(msg.ids))
+                .then(() => sendResponse({ ok: true }))
                 .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
             return true;
         }
 
-        if (msg.type === 'DELETE_CHATS') {
-            enqueueWrite(() => storage.deleteChats(msg.ids))
+        if (msg.type === 'UNMARK_PROCESSED') {
+            enqueueWrite(() => storage.unmarkChatProcessed(msg.ids))
                 .then(() => sendResponse({ ok: true }))
                 .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
             return true;

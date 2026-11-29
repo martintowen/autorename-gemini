@@ -20,7 +20,7 @@
                 type="search"
                 id="search-input"
                 class="search-input"
-                placeholder="Search chats... (搜索标题、ID 或已同步的对话内容)"
+                placeholder="Search chats... (支持多关键词空格分隔，搜索标题、标签或对话正文)"
                 autocomplete="off"
             />
         </div>
@@ -46,22 +46,36 @@
     </header>
 
     <section class="subbar">
-        <div class="filter-tabs" id="filter-tabs">
-            <button class="tab-btn active" data-filter="all">全部 <span class="tab-count" id="count-all">0</span></button>
-            <button class="tab-btn" data-filter="active">未归档 <span class="tab-count" id="count-active">0</span></button>
-            <button class="tab-btn" data-filter="archived">已归档 <span class="tab-count" id="count-archived">0</span></button>
-            <button class="tab-btn" data-filter="untimestamped">未加时间戳 <span class="tab-count" id="count-untimestamped">0</span></button>
-        </div>
+        <div class="filter-tabs" id="filter-tabs"></div>
 
         <div class="subbar-actions">
-            <div id="bulk-actions" class="bulk-actions" style="display: none;">
-                <span id="selected-label" class="selected-label">已选 0 项</span>
-                <button id="btn-bulk-archive" class="btn-ghost">📦 归档选中</button>
-                <button id="btn-bulk-unarchive" class="btn-ghost">📂 取消归档</button>
-                <button id="btn-bulk-delete" class="btn-ghost btn-danger">🗑️ 移除记录</button>
-            </div>
-            <button id="btn-sync-tabs" class="btn-ghost">🔄 从 Gemini 页面同步</button>
+            <button id="btn-manage-tags" class="btn-ghost">🏷️ 标签与命名设置</button>
+            <button id="btn-hydrate-missing" class="btn-ghost" title="自动加载尚未同步正文的对话，便于全文搜索与完整导出">📥 补全缺失正文</button>
+            <button id="btn-sync-tabs" class="btn-ghost">🔄 同步 Gemini 页面</button>
         </div>
+    </section>
+
+    <section id="bulk-bar" class="bulk-bar" style="display: none;">
+        <div class="bulk-bar-left">
+            <span id="selected-label" class="selected-label">已选 0 项</span>
+            <label class="bulk-tag-picker">
+                <span>操作标签：</span>
+                <select id="bulk-tag-select" class="select-input"></select>
+            </label>
+        </div>
+        <div class="bulk-bar-actions">
+            <button id="btn-bulk-add-ts" class="btn-ghost">🕒 批量加时间戳</button>
+            <button id="btn-bulk-remove-ts" class="btn-ghost">↩️ 批量移除时间戳</button>
+            <button id="btn-bulk-set-tag" class="btn-ghost">🏷️ 批量设置标签</button>
+            <button id="btn-bulk-clear-tags" class="btn-ghost">🧹 清除标签</button>
+            <button id="btn-bulk-hydrate" class="btn-ghost">📥 同步选中正文</button>
+            <button id="btn-bulk-delete" class="btn-ghost btn-danger">🗑️ 移除记录</button>
+        </div>
+    </section>
+
+    <section id="batch-banner" class="batch-banner" style="display: none;">
+        <span id="batch-banner-text">正在执行批量任务…</span>
+        <button id="btn-stop-batch" class="btn-ghost btn-danger">⏹ 停止</button>
     </section>
 
     <main class="table-wrap">
@@ -83,7 +97,7 @@
             <p class="empty-title">暂无匹配的对话记录</p>
             <p class="empty-desc">
                 请打开 <a href="https://gemini.google.com/" target="_blank" rel="noreferrer">gemini.google.com</a>
-                浏览或滚动左侧对话列表，扩展会自动抓取标题、真实时间戳与正文内容。
+                浏览对话，或点击右上角「同步 Gemini 页面」与「补全缺失正文」。
             </p>
         </div>
     </main>
@@ -103,6 +117,57 @@
                 </div>
             </div>
             <div id="modal-messages" class="modal-body"></div>
+        </div>
+    </div>
+
+    <!-- Tag & Naming Settings Modal -->
+    <div id="tag-modal-backdrop" class="modal-backdrop" style="display: none;">
+        <div class="modal-card modal-card-sm" role="dialog" aria-modal="true">
+            <div class="modal-header">
+                <div class="modal-title-wrap">
+                    <h2>标签分类与命名位置设置</h2>
+                    <div class="modal-meta">自定义标签将自动成为管理面板分类标签页</div>
+                </div>
+                <button id="tag-modal-close" class="icon-btn" title="关闭">✕</button>
+            </div>
+            <div class="modal-body">
+                <div class="settings-grid">
+                    <label class="field">
+                        <span>时间戳格式</span>
+                        <select id="cfg-format" class="select-input"></select>
+                    </label>
+                    <label class="field">
+                        <span>命名位置（前 / 后）</span>
+                        <select id="cfg-position" class="select-input"></select>
+                    </label>
+                    <label class="field">
+                        <span>标签样式</span>
+                        <select id="cfg-tag-style" class="select-input"></select>
+                    </label>
+                    <label class="field">
+                        <span>默认附带标签</span>
+                        <select id="cfg-default-tag" class="select-input"></select>
+                    </label>
+                </div>
+
+                <label class="field" id="cfg-custom-wrap" style="display: none;">
+                    <span>自定义时间模板（YYYY/YY/MM/DD/HH/mm/ss）</span>
+                    <input type="text" id="cfg-custom-template" class="search-input" placeholder="[YYYY/MM/DD HH:mm]" />
+                </label>
+
+                <div class="preview-box">
+                    命名预览：<code id="cfg-preview"></code>
+                </div>
+
+                <div class="field">
+                    <span>管理自定义标签</span>
+                    <div class="tag-input-row">
+                        <input type="text" id="cfg-new-tag" class="search-input" placeholder="输入标签名（如：归档、学习、项目A）" maxlength="20" />
+                        <button id="cfg-add-tag-btn" class="btn-primary">添加标签</button>
+                    </div>
+                    <div id="cfg-tag-list" class="cfg-tag-list"></div>
+                </div>
+            </div>
         </div>
     </div>
 

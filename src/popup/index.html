@@ -21,6 +21,10 @@
         <button id="btn-open-dashboard" class="btn btn-primary">📋 打开对话管理与导出面板</button>
         <div class="action-row">
             <button id="btn-rename-current" class="btn btn-secondary">🕒 补加当前时间戳</button>
+            <button id="btn-remove-current" class="btn btn-secondary">↩️ 移除当前时间戳</button>
+        </div>
+        <div class="action-row">
+            <button id="btn-batch-untimestamped" class="btn btn-secondary">⚡ 批量补加时间戳</button>
             <button id="btn-sync-now" class="btn btn-secondary">🔄 同步列表</button>
         </div>
         <div id="status-msg" class="status-msg"></div>
@@ -36,10 +40,6 @@
             <span>优先使用捕获的真实创建时间</span>
         </label>
         <label class="toggle-row">
-            <input type="checkbox" id="opt-hide-archived" />
-            <span>在 Gemini 侧边栏隐藏已归档对话</span>
-        </label>
-        <label class="toggle-row">
             <input type="checkbox" id="opt-floating" />
             <span>显示页面右下角快捷悬浮栏</span>
         </label>
@@ -50,15 +50,44 @@
     </section>
 
     <section class="card">
-        <label class="field">
-            <span>时间戳格式</span>
-            <select id="opt-format"></select>
-        </label>
+        <div class="field-row">
+            <label class="field">
+                <span>时间戳格式</span>
+                <select id="opt-format"></select>
+            </label>
+            <label class="field">
+                <span>命名位置</span>
+                <select id="opt-position"></select>
+            </label>
+        </div>
+
         <label class="field" id="custom-wrap" style="display: none;">
             <span>自定义模板（YYYY/YY/MM/DD/HH/mm/ss）</span>
-            <input type="text" id="opt-custom" placeholder="[YYYY/MM/DD HH:mm] " />
+            <input type="text" id="opt-custom" placeholder="[YYYY/MM/DD HH:mm]" />
         </label>
+
+        <div class="field-row">
+            <label class="field">
+                <span>默认附带标签</span>
+                <select id="opt-default-tag"></select>
+            </label>
+            <label class="field">
+                <span>标签样式</span>
+                <select id="opt-tag-style"></select>
+            </label>
+        </div>
+
+        <div class="field">
+            <span>自定义标签列表（用于命名与面板分类）</span>
+            <div class="tag-add-row">
+                <input type="text" id="new-tag-input" placeholder="输入新标签，如：归档 / 学习" maxlength="20" />
+                <button type="button" id="btn-add-tag" class="btn btn-secondary btn-sm">+ 添加</button>
+            </div>
+            <div id="tag-chips" class="tag-chips"></div>
+        </div>
+
         <div class="preview">预览：<code id="preview-text"></code></div>
+
         <label class="field">
             <span>标题稳定等待时间（毫秒）</span>
             <input type="number" id="opt-delay" min="500" max="15000" step="500" />

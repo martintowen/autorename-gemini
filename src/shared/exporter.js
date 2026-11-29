@@ -47,6 +47,7 @@
         const includeThinking = Boolean(options.includeThinking);
         const includeMetadata = Boolean(options.includeMetadata);
         const messages = Array.isArray(chat.messages) ? chat.messages : [];
+        const tags = Array.isArray(chat.tags) ? chat.tags : [];
 
         if (format === 'json') {
             const payload = {
@@ -57,7 +58,7 @@
                 payload.url = chat.url;
                 payload.createdAt = chat.createdAt ? new Date(chat.createdAt).toISOString() : null;
                 payload.updatedAt = chat.updatedAt ? new Date(chat.updatedAt).toISOString() : null;
-                payload.archived = Boolean(chat.archived);
+                payload.tags = tags;
                 payload.timestampSource = chat.timestampSource || null;
             }
             if (includeChat) {
@@ -76,11 +77,13 @@
         }
 
         if (format === 'html') {
+            const tagsHtml = tags.length > 0 ? `<span>Tags: ${escapeHtml(tags.join(', '))}</span>` : '';
             const metaHtml = includeMetadata
                 ? `<div class="meta">
                     <span>ID: ${escapeHtml(chat.id)}</span>
                     <span>Created: ${escapeHtml(formatDisplayDate(chat.createdAt || chat.firstSeenAt))}</span>
                     <span>Updated: ${escapeHtml(formatDisplayDate(chat.updatedAt))}</span>
+                    ${tagsHtml}
                     <span>URL: <a href="${escapeHtml(chat.url)}">${escapeHtml(chat.url)}</a></span>
                    </div>`
                 : '';
@@ -88,7 +91,7 @@
             const bodyHtml = !includeChat
                 ? '<p class="empty">Chat content excluded by export options.</p>'
                 : messages.length === 0
-                  ? '<p class="empty">尚未捕获该对话正文（请在 Gemini 中打开一次该对话以同步消息内容）。</p>'
+                  ? '<p class="empty">尚未捕获该对话正文（请在管理面板点击「补全缺失正文」或在 Gemini 中打开该对话）。</p>'
                   : messages
                         .map((m) => {
                             const thinkingHtml =
@@ -138,13 +141,15 @@ ${bodyHtml}
             lines.push(`- URL: ${chat.url}`);
             lines.push(`- Created: ${formatDisplayDate(chat.createdAt || chat.firstSeenAt)}`);
             lines.push(`- Updated: ${formatDisplayDate(chat.updatedAt)}`);
-            lines.push(`- Archived: ${chat.archived ? 'Yes' : 'No'}`);
+            if (tags.length > 0) {
+                lines.push(`- Tags: ${tags.join(', ')}`);
+            }
             lines.push('');
         }
 
         if (includeChat) {
             if (messages.length === 0) {
-                lines.push('(尚未捕获该对话正文：请在 Gemini 网页中打开该对话一次以自动同步全文)');
+                lines.push('(尚未捕获该对话正文：请在管理面板点击「补全缺失正文」或在 Gemini 网页中打开该对话一次)');
             } else {
                 for (const m of messages) {
                     const role = formatRoleLabel(m.role);

@@ -14,25 +14,35 @@
     } = ns;
     const {
         escapeRegExp,
-        formatTimestamp,
-        hasTimestampPrefix,
+        formatTag,
+        hasTimestamp,
+        stripTimestamp,
+        stripTimestampAndTags,
+        parseTitleMeta,
+        buildFormattedTitle,
         parseTimestampFromTitle,
     } = ns.timestamp;
-    const { canonicalChatId, getSettings, getProcessedIds, markChatProcessed, getArchivedIds } = ns.storage;
+    const { canonicalChatId, getSettings, getProcessedIds, markChatProcessed, getChatsMap } = ns.storage;
     const { parseBatchExecuteText, extractRecordsFromPayload, extractFromInlineScripts } = ns.parser;
 
     const state = {
         settings: { ...ns.DEFAULT_SETTINGS },
         processedIds: new Set(),
-        archivedIds: new Set(),
         capturedMeta: new Map(), // chatId -> { createdAt, updatedAt, title, timestampSource }
         isRenaming: false,
+        batchState: {
+            running: false,
+            cancelled: false,
+            jobId: '',
+        },
         activeWatchTask: null,
         currentPath: location.pathname,
+        routeChangedAt: 0,
         wasOnNewChat: isNewChatPath(location.pathname),
         lastSidebarNavClick: { time: 0, chatId: null, isNewChatBtn: false },
         lastPromptSubmitTime: 0,
         syncTimer: null,
+        syncFirstQueuedAt: 0,
     };
 
     // =========================================================================
@@ -146,7 +156,7 @@
     }
 
     // =========================================================================
-    // 3. 侧边栏对话定位、标题提取与归档隐藏
+    // 3. 侧边栏对话定位与标题提取
     // =========================================================================
 
     function getSidebarRoot() {
@@ -235,26 +245,25 @@
         return list.length > 0 ? list : [convEl];
     }
 
-    function applyArchiveVisibilityToSidebar() {
-        const sidebar = getSidebarRoot();
-        if (!sidebar) return;
-        const shouldHide = Boolean(state.settings.hideArchivedInSidebar);
-        const items = getConversationListElements(sidebar, true);
-
-        for (const el of items) {
-            const id = getElementChatId(el);
-            const row = el.closest('[role="listitem"], .conversation-items-container') || el;
-            const isArchived = Boolean(id && state.archivedIds.has(id));
-            if (shouldHide && isArchived) {
-                row.classList.add('gemini-ext-archived-hidden');
-            } else {
-                row.classList.remove('gemini-ext-archived-hidden');
+    function findSidebarScrollContainer(sidebar) {
+        const candidates = [
+            sidebar.querySelector('[class*="overflow"], [class*="scroll"], mat-nav-list, .conversations-container'),
+            ...Array.from(sidebar.querySelectorAll('div, nav, ul')),
+        ].filter(Boolean);
+        for (const el of candidates) {
+            const style = window.getComputedStyle(el);
+            if (
+                (style.overflowY === 'auto' || style.overflowY === 'scroll') &&
+                el.scrollHeight > el.clientHeight + 40
+            ) {
+                return el;
             }
         }
+        return null;
     }
 
     // =========================================================================
-    // 4. 抓包 + DOM 对话同步（修复时间戳抓取 + 提取正文）
+    // 4. 抓包 + DOM 对话同步（修复时间戳抓取 + 无刷新完整提取正文）
     // =========================================================================
 
     function cacheCapturedMeta(records) {
@@ -279,49 +288,102 @@
         }
     }
 
+    function readCleanElementText(el) {
+        if (!el) return '';
+        const inner = (el.innerText || '').trim();
+        if (inner) return inner;
+        const clone = el.cloneNode(true);
+        clone.querySelectorAll('button, mat-icon, .mat-icon, svg, [aria-hidden="true"]').forEach((n) => n.remove());
+        return (clone.textContent || '').replace(/\n{3,}/g, '\n\n').trim();
+    }
+
     function extractCurrentChatMessagesFromDom() {
         const turns = [];
-        const turnNodes = document.querySelectorAll(
-            'user-query, model-response, [data-message-author-role], .conversation-container'
-        );
+        let turnNodes = Array.from(document.querySelectorAll('user-query, model-response'));
+        if (turnNodes.length === 0) {
+            turnNodes = Array.from(document.querySelectorAll('[data-message-author-role]')).filter(
+                (el) => !el.parentElement?.closest('[data-message-author-role]')
+            );
+        }
 
-        if (turnNodes.length > 0) {
-            for (const node of turnNodes) {
-                const tag = node.tagName.toLowerCase();
-                if (tag === 'user-query' || node.getAttribute('data-message-author-role') === 'user') {
-                    const textEl = node.querySelector('.query-text, .user-query-text, [class*="query-text"]') || node;
-                    const text = (textEl.innerText || textEl.textContent || '').trim();
-                    if (text) turns.push({ role: 'user', content: text });
-                } else if (tag === 'model-response' || node.getAttribute('data-message-author-role') === 'model') {
-                    const thoughtEl = node.querySelector(
-                        '.thoughts-content, [data-test-id="thought-process"], [class*="thought-content"]'
-                    );
-                    const thinking = thoughtEl ? (thoughtEl.innerText || thoughtEl.textContent || '').trim() : '';
+        for (const node of turnNodes) {
+            const tag = node.tagName.toLowerCase();
+            const roleAttr = node.getAttribute('data-message-author-role');
 
-                    const contentEl =
-                        node.querySelector('.model-response-text, message-content, .markdown') || node;
-                    let content = (contentEl.innerText || contentEl.textContent || '').trim();
-                    if (thinking && content.startsWith(thinking)) {
-                        content = content.slice(thinking.length).trim();
+            if (tag === 'user-query' || roleAttr === 'user') {
+                const queryEls = Array.from(
+                    node.querySelectorAll('.query-text, .user-query-text, [class*="query-text"]')
+                ).filter((el) => !el.parentElement?.closest('.query-text, .user-query-text'));
+                let text = '';
+                if (queryEls.length > 0) {
+                    text = queryEls.map(readCleanElementText).filter(Boolean).join('\n');
+                } else {
+                    text = readCleanElementText(node);
+                }
+                if (text) turns.push({ role: 'user', content: text });
+            } else if (tag === 'model-response' || roleAttr === 'model') {
+                const thoughtEl = node.querySelector(
+                    '.thoughts-content, [data-test-id="thought-process"], model-thoughts, [class*="thought-content"]'
+                );
+                const thinking = thoughtEl ? readCleanElementText(thoughtEl) : '';
+
+                // 排除思考区内部元素，避免把思维链误当作正文
+                const candidateEls = Array.from(
+                    node.querySelectorAll('.model-response-text, message-content, .markdown')
+                ).filter((el) => {
+                    if (
+                        el.closest('.thoughts-content, [data-test-id="thought-process"], model-thoughts, [class*="thought-content"]')
+                    ) {
+                        return false;
                     }
-                    if (content || thinking) {
-                        turns.push({ role: 'model', content, thinking });
-                    }
+                    const parentMatch = el.parentElement?.closest('.model-response-text, message-content, .markdown');
+                    return !parentMatch || !node.contains(parentMatch);
+                });
+
+                let content = '';
+                if (candidateEls.length > 0) {
+                    content = candidateEls.map(readCleanElementText).filter(Boolean).join('\n\n');
+                } else {
+                    const clone = node.cloneNode(true);
+                    clone
+                        .querySelectorAll(
+                            '.thoughts-content, [data-test-id="thought-process"], model-thoughts, [class*="thought-content"], button, mat-icon, svg'
+                        )
+                        .forEach((n) => n.remove());
+                    content = (clone.textContent || '').trim();
+                }
+
+                if (thinking && content.startsWith(thinking)) {
+                    content = content.slice(thinking.length).trim();
+                }
+                if (content || thinking) {
+                    turns.push({ role: 'model', content, thinking });
                 }
             }
         }
 
-        // 去重相邻相同内容
         const deduped = [];
         for (const t of turns) {
             const last = deduped[deduped.length - 1];
-            if (last && last.role === t.role && last.content === t.content) continue;
+            if (last && last.role === t.role && last.content === t.content && last.thinking === t.thinking) {
+                continue;
+            }
             deduped.push(t);
         }
         return deduped;
     }
 
-    async function syncVisibleChatsToStorage() {
+    function isMainChatLoading() {
+        const spinners = document.querySelectorAll(
+            'main [role="progressbar"], main mat-spinner, main .loading-spinner, main [aria-busy="true"]'
+        );
+        for (const s of spinners) {
+            if (isElementVisible(s)) return true;
+        }
+        return false;
+    }
+
+    async function syncVisibleChatsToStorage({ forceMessages = false } = {}) {
         const recordsById = new Map();
         const sidebar = getSidebarRoot();
         const items = getConversationListElements(sidebar, true);
@@ -347,9 +409,10 @@
             });
         }
 
-        // 同步当前正在浏览的对话正文与标题
+        // 同步当前正在浏览的对话正文与标题（防 SPA 刚切换时的瞬态错位）
         const currentId = extractChatId(location.pathname);
-        if (currentId) {
+        const routeSettled = Date.now() - state.routeChangedAt >= 450 || forceMessages;
+        if (currentId && routeSettled && !isMainChatLoading()) {
             const messages = extractCurrentChatMessagesFromDom();
             const captured = state.capturedMeta.get(currentId);
             const existing = recordsById.get(currentId) || {
@@ -363,6 +426,7 @@
             if (messages.length > 0) {
                 existing.messages = messages;
                 existing.messageCount = messages.length;
+                if (forceMessages) existing.forceMessages = true;
                 if (!existing.title) {
                     const firstUser = messages.find((m) => m.role === 'user');
                     if (firstUser) {
@@ -379,11 +443,27 @@
         }
     }
 
-    function scheduleSync(delayMs = 900) {
+    function scheduleSync(delayMs = 700) {
+        const now = Date.now();
+        if (!state.syncFirstQueuedAt) {
+            state.syncFirstQueuedAt = now;
+        }
+        // 防止页面持续发生微动画/流式更新时防抖被无限推迟
+        const elapsed = now - state.syncFirstQueuedAt;
+        if (elapsed >= 1600) {
+            if (state.syncTimer) {
+                clearTimeout(state.syncTimer);
+                state.syncTimer = null;
+            }
+            state.syncFirstQueuedAt = 0;
+            syncVisibleChatsToStorage();
+            return;
+        }
+
         if (state.syncTimer) clearTimeout(state.syncTimer);
         state.syncTimer = setTimeout(() => {
             state.syncTimer = null;
-            applyArchiveVisibilityToSidebar();
+            state.syncFirstQueuedAt = 0;
             syncVisibleChatsToStorage();
         }, delayMs);
     }
@@ -410,6 +490,9 @@
                 log('从网络响应提取到真实时间戳记录:', extracted.length);
                 sendRuntimeMessage({ type: 'UPSERT_CHATS', records: extracted });
             }
+            if (currentChatId && envelopes.length > 0) {
+                scheduleSync(600);
+            }
         });
     }
 
@@ -423,7 +506,7 @@
     }
 
     // =========================================================================
-    // 5. 官方 UI 重命名自动化流程
+    // 5. 官方 UI 重命名自动化流程（支持前缀/后缀、自定义标签、撤回与批量）
     // =========================================================================
 
     function findConversationByChatId(sidebar, chatId) {
@@ -441,6 +524,26 @@
                 return el;
             }
         }
+        return null;
+    }
+
+    async function findConversationWithScroll(chatId, maxScrollSteps = 8) {
+        const sidebar = getSidebarRoot();
+        let el = findConversationByChatId(sidebar, chatId);
+        if (el) return el;
+
+        const scroller = findSidebarScrollContainer(sidebar);
+        if (!scroller) return null;
+
+        const origTop = scroller.scrollTop;
+        for (let step = 0; step < maxScrollSteps; step++) {
+            scroller.scrollTop += Math.max(260, Math.floor(scroller.clientHeight * 0.8));
+            await sleep(260);
+            el = findConversationByChatId(sidebar, chatId);
+            if (el) return el;
+            if (scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 4) break;
+        }
+        scroller.scrollTop = origTop;
         return null;
     }
 
@@ -624,7 +727,7 @@
             if (localMeta?.createdAt) {
                 return { ts: localMeta.createdAt, source: '捕获创建时刻' };
             }
-            const storedChats = await ns.storage.getChatsMap();
+            const storedChats = await getChatsMap();
             const stored = storedChats[canonicalChatId(chatId)];
             if (stored?.createdAt) {
                 return { ts: stored.createdAt, source: '历史创建时刻' };
@@ -633,7 +736,64 @@
         return { ts: Date.now(), source: '当前时刻' };
     }
 
-    async function renameConversationWithTimestamp(chatId, { manual = false, allowFirstFallback = false } = {}) {
+    async function performUiRename(convEl, newTitle) {
+        const rowAncestors = getRowAncestors(convEl);
+
+        convEl.scrollIntoView({ block: 'nearest' });
+        rowAncestors.forEach(triggerHover);
+        await sleep(160);
+
+        const moreBtn = await waitForCondition(() => findMoreMenuButton(rowAncestors), 1600, 70);
+        if (!moreBtn) {
+            return { ok: false, reason: 'no_more_btn', message: '未找到该对话的“更多(⋮)”操作按钮。' };
+        }
+
+        moreBtn.click();
+        const menuPanel = await waitForCondition(getOpenMenuPanel, 2200, 50);
+        if (!menuPanel) {
+            return { ok: false, reason: 'no_menu', message: '未能打开对话操作菜单。' };
+        }
+
+        const renameItem = findRenameMenuItem(menuPanel);
+        if (!renameItem) {
+            document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+            return { ok: false, reason: 'no_rename_item', message: '菜单中未找到“重命名 / Rename”选项。' };
+        }
+
+        renameItem.click();
+        const inputCtx = await waitForCondition(() => findRenameInput(rowAncestors), 2200, 50);
+        if (!inputCtx) {
+            return { ok: false, reason: 'no_input', message: '未能打开重命名输入框。' };
+        }
+
+        setNativeInputValue(inputCtx.input, newTitle);
+        await sleep(150);
+
+        const confirmBtn = findConfirmButton(inputCtx.dialog);
+        if (confirmBtn && !confirmBtn.disabled) {
+            confirmBtn.click();
+        } else {
+            inputCtx.input.dispatchEvent(
+                new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true })
+            );
+            inputCtx.input.dispatchEvent(
+                new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true })
+            );
+        }
+
+        if (inputCtx.dialog) {
+            await waitForCondition(() => !isElementVisible(inputCtx.dialog), 2200, 80);
+        } else {
+            await sleep(250);
+        }
+
+        return { ok: true };
+    }
+
+    async function renameConversationWithTimestamp(
+        chatId,
+        { manual = false, allowFirstFallback = false, tag = undefined, position = undefined, forceReapply = false, allowScrollSearch = false } = {}
+    ) {
         if (state.isRenaming) {
             if (manual) showToast('正在处理重命名，请稍候…', 'info');
             return { ok: false, reason: 'busy' };
@@ -646,10 +806,13 @@
         state.isRenaming = true;
         try {
             await ensureSidebarExpanded();
-            const convEl = findConversationElement(chatId, { allowFirstFallback });
+            let convEl = findConversationElement(chatId, { allowFirstFallback });
+            if (!convEl && allowScrollSearch) {
+                convEl = await findConversationWithScroll(chatId);
+            }
             if (!convEl) {
-                const msg = '未在左侧边栏找到当前对话，请展开侧边栏后重试。';
-                showToast(manual ? msg : `自动加时间戳失败：${msg}`, 'error');
+                const msg = '未在左侧边栏找到对应对话，请展开或滚动侧边栏后重试。';
+                if (manual) showToast(msg, 'error');
                 return { ok: false, reason: 'not_found' };
             }
 
@@ -659,7 +822,8 @@
                 return { ok: false, reason: 'placeholder_title' };
             }
 
-            if (hasTimestampPrefix(originalTitle, state.settings)) {
+            const alreadyHasTs = hasTimestamp(originalTitle, state.settings);
+            if (alreadyHasTs && !forceReapply) {
                 await markChatProcessed(chatId);
                 state.processedIds.add(canonicalChatId(chatId));
                 if (manual) showToast(`当前标题已包含时间戳：${originalTitle}`, 'info');
@@ -667,71 +831,402 @@
             }
 
             const { ts, source } = await resolveTimestampForChat(chatId);
-            const tpl = ns.timestamp.getActiveTemplate(state.settings);
-            const newTitle = `${formatTimestamp(ts, tpl)}${originalTitle}`;
-            const rowAncestors = getRowAncestors(convEl);
+            const newTitle = buildFormattedTitle({
+                rawTitle: originalTitle,
+                timestampMs: ts,
+                settings: state.settings,
+                tag,
+                position,
+                includeTimestamp: true,
+                preserveExistingTags: tag === undefined,
+            });
 
-            convEl.scrollIntoView({ block: 'nearest' });
-            rowAncestors.forEach(triggerHover);
-            await sleep(160);
-
-            const moreBtn = await waitForCondition(() => findMoreMenuButton(rowAncestors), 1500, 70);
-            if (!moreBtn) {
-                showToast('未找到该对话的“更多(⋮)”操作按钮。', 'error');
-                return { ok: false, reason: 'no_more_btn' };
+            if (newTitle === originalTitle) {
+                return { ok: true, skipped: true };
             }
 
-            moreBtn.click();
-            const menuPanel = await waitForCondition(getOpenMenuPanel, 2200, 50);
-            if (!menuPanel) {
-                showToast('未能打开对话操作菜单。', 'error');
-                return { ok: false, reason: 'no_menu' };
-            }
-
-            const renameItem = findRenameMenuItem(menuPanel);
-            if (!renameItem) {
-                document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-                showToast('菜单中未找到“重命名 / Rename”选项。', 'error');
-                return { ok: false, reason: 'no_rename_item' };
-            }
-
-            renameItem.click();
-            const inputCtx = await waitForCondition(() => findRenameInput(rowAncestors), 2200, 50);
-            if (!inputCtx) {
-                showToast('未能打开重命名输入框。', 'error');
-                return { ok: false, reason: 'no_input' };
-            }
-
-            setNativeInputValue(inputCtx.input, newTitle);
-            await sleep(150);
-
-            const confirmBtn = findConfirmButton(inputCtx.dialog);
-            if (confirmBtn && !confirmBtn.disabled) {
-                confirmBtn.click();
-            } else {
-                inputCtx.input.dispatchEvent(
-                    new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true })
-                );
-                inputCtx.input.dispatchEvent(
-                    new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true })
-                );
-            }
-
-            if (inputCtx.dialog) {
-                await waitForCondition(() => !isElementVisible(inputCtx.dialog), 2200, 80);
+            const res = await performUiRename(convEl, newTitle);
+            if (!res.ok) {
+                if (manual) showToast(res.message, 'error');
+                return res;
             }
 
             await markChatProcessed(chatId);
             state.processedIds.add(canonicalChatId(chatId));
+            await sendRuntimeMessage({
+                type: 'UPSERT_CHATS',
+                records: [
+                    {
+                        id: canonicalChatId(chatId),
+                        title: newTitle,
+                        lastRename: { before: originalTitle, after: newTitle, at: Date.now() },
+                    },
+                ],
+            });
             scheduleSync(400);
-            showToast(`已重命名（${source}）：${newTitle}`, 'success', 3600);
+            if (manual) showToast(`已重命名（${source}）：${newTitle}`, 'success', 3600);
             return { ok: true, newTitle };
         } catch (err) {
             warn('重命名失败:', err);
-            showToast(`添加时间戳失败：${err.message || '未知错误'}`, 'error');
+            if (manual) showToast(`添加时间戳失败：${err.message || '未知错误'}`, 'error');
             return { ok: false, reason: 'exception' };
         } finally {
             state.isRenaming = false;
+        }
+    }
+
+    async function removeTimestampFromChat(
+        chatId,
+        { manual = false, alsoRemoveTags = false, allowScrollSearch = false } = {}
+    ) {
+        if (state.isRenaming) {
+            if (manual) showToast('正在处理重命名，请稍候…', 'info');
+            return { ok: false, reason: 'busy' };
+        }
+        if (!chatId) {
+            if (manual) showToast('请先打开一个对话再移除时间戳。', 'warn');
+            return { ok: false, reason: 'no_chat_id' };
+        }
+
+        state.isRenaming = true;
+        try {
+            await ensureSidebarExpanded();
+            let convEl = findConversationElement(chatId, { allowFirstFallback: false });
+            if (!convEl && allowScrollSearch) {
+                convEl = await findConversationWithScroll(chatId);
+            }
+            if (!convEl) {
+                if (manual) showToast('未在左侧边栏找到对应对话。', 'error');
+                return { ok: false, reason: 'not_found' };
+            }
+
+            const currentTitle = extractCleanTitle(convEl);
+            if (!currentTitle) return { ok: false, reason: 'empty_title' };
+
+            const storedChats = await getChatsMap();
+            const stored = storedChats[canonicalChatId(chatId)];
+
+            let nextTitle = alsoRemoveTags
+                ? stripTimestampAndTags(currentTitle, state.settings)
+                : stripTimestamp(currentTitle, state.settings);
+
+            // 若精确撤回刚添加的命名且未改动过标题，则恢复 lastRename.before
+            if (
+                stored?.lastRename?.after === currentTitle &&
+                stored?.lastRename?.before &&
+                (!hasTimestamp(stored.lastRename.before, state.settings))
+            ) {
+                if (alsoRemoveTags || extractCleanTitle(convEl) === currentTitle) {
+                    const beforeMeta = parseTitleMeta(stored.lastRename.before, state.settings);
+                    if (alsoRemoveTags) {
+                        nextTitle = beforeMeta.cleanTitle || stored.lastRename.before;
+                    } else if (!hasTimestamp(currentTitle, state.settings)) {
+                        nextTitle = stored.lastRename.before;
+                    }
+                }
+            }
+
+            if (!nextTitle || nextTitle === currentTitle) {
+                if (manual) showToast('当前标题未检测到可移除的时间戳。', 'info');
+                return { ok: true, skipped: true };
+            }
+
+            const res = await performUiRename(convEl, nextTitle);
+            if (!res.ok) {
+                if (manual) showToast(res.message, 'error');
+                return res;
+            }
+
+            const canonical = canonicalChatId(chatId);
+            state.processedIds.delete(canonical);
+            await sendRuntimeMessage({ type: 'UNMARK_PROCESSED', ids: [canonical] });
+            await sendRuntimeMessage({
+                type: 'UPSERT_CHATS',
+                records: [{ id: canonical, title: nextTitle, lastRename: null }],
+            });
+            scheduleSync(400);
+            if (manual) showToast(`已移除时间戳：${nextTitle}`, 'success');
+            return { ok: true, newTitle: nextTitle };
+        } catch (err) {
+            warn('移除时间戳失败:', err);
+            if (manual) showToast(`移除时间戳失败：${err.message || '未知错误'}`, 'error');
+            return { ok: false, reason: 'exception' };
+        } finally {
+            state.isRenaming = false;
+        }
+    }
+
+    async function setChatTagOnPage(chatId, { tag = '', position = undefined, manual = false, allowScrollSearch = false } = {}) {
+        if (state.isRenaming) return { ok: false, reason: 'busy' };
+        if (!chatId) return { ok: false, reason: 'no_chat_id' };
+
+        state.isRenaming = true;
+        try {
+            await ensureSidebarExpanded();
+            let convEl = findConversationElement(chatId, { allowFirstFallback: false });
+            if (!convEl && allowScrollSearch) {
+                convEl = await findConversationWithScroll(chatId);
+            }
+            if (!convEl) {
+                if (manual) showToast('未在左侧边栏找到对应对话。', 'error');
+                return { ok: false, reason: 'not_found' };
+            }
+
+            const currentTitle = extractCleanTitle(convEl);
+            const meta = parseTitleMeta(currentTitle, state.settings);
+            const pos = position || state.settings.position || 'prefix';
+            const cleanTag = String(tag || '').trim();
+            const tagPart = cleanTag ? formatTag(cleanTag, state.settings.tagStyle) : '';
+
+            let nextTitle = '';
+            if (meta.hasTimestamp) {
+                // 保留原有时间戳字符串，仅替换/移除标签与调整位置
+                const badges = [meta.timestampText, tagPart].filter(Boolean).join(' ').trim();
+                nextTitle = pos === 'suffix' ? `${meta.cleanTitle} ${badges}` : `${badges} ${meta.cleanTitle}`;
+            } else {
+                nextTitle = tagPart
+                    ? pos === 'suffix'
+                        ? `${meta.cleanTitle} ${tagPart}`
+                        : `${tagPart} ${meta.cleanTitle}`
+                    : meta.cleanTitle;
+            }
+            nextTitle = nextTitle.replace(/\s+/g, ' ').trim();
+
+            if (!nextTitle || nextTitle === currentTitle) {
+                return { ok: true, skipped: true };
+            }
+
+            const res = await performUiRename(convEl, nextTitle);
+            if (!res.ok) {
+                if (manual) showToast(res.message, 'error');
+                return res;
+            }
+
+            await sendRuntimeMessage({
+                type: 'UPSERT_CHATS',
+                records: [{ id: canonicalChatId(chatId), title: nextTitle }],
+            });
+            scheduleSync(400);
+            if (manual) showToast(`已更新标签：${nextTitle}`, 'success');
+            return { ok: true, newTitle: nextTitle };
+        } catch (err) {
+            warn('设置标签失败:', err);
+            return { ok: false, reason: 'exception' };
+        } finally {
+            state.isRenaming = false;
+        }
+    }
+
+    function emitBatchProgress(payload) {
+        sendRuntimeMessage({ type: 'BATCH_PROGRESS', ...payload });
+    }
+
+    async function hydrateChatsFromSidebar(chatIds, jobId) {
+        const total = chatIds.length;
+        let succeeded = 0;
+        let failed = 0;
+        const originalPath = location.pathname;
+
+        await ensureSidebarExpanded();
+
+        for (let i = 0; i < total; i++) {
+            if (state.batchState.cancelled) break;
+            const chatId = canonicalChatId(chatIds[i]);
+            emitBatchProgress({
+                jobId,
+                action: 'hydrate',
+                current: i + 1,
+                total,
+                succeeded,
+                failed,
+                done: false,
+                currentChatId: chatId,
+            });
+
+            let convEl = findConversationElement(chatId, { allowFirstFallback: false });
+            if (!convEl) convEl = await findConversationWithScroll(chatId);
+
+            if (!convEl) {
+                failed++;
+                continue;
+            }
+
+            convEl.scrollIntoView({ block: 'nearest' });
+            convEl.click();
+
+            const entered = await waitForCondition(() => extractChatId(location.pathname) === chatId, 3500, 80);
+            if (!entered) {
+                failed++;
+                continue;
+            }
+
+            // 等待对话正文加载完成并稳定
+            await sleep(550);
+            await waitForCondition(() => !isMainChatLoading() && extractCurrentChatMessagesFromDom().length > 0, 7000, 150);
+            await sleep(450);
+
+            const messages = extractCurrentChatMessagesFromDom();
+            if (messages.length > 0) {
+                const title = extractCleanTitle(convEl);
+                await sendRuntimeMessage({
+                    type: 'UPSERT_CHATS',
+                    records: [
+                        {
+                            id: chatId,
+                            title: title || undefined,
+                            messages,
+                            messageCount: messages.length,
+                            forceMessages: true,
+                        },
+                    ],
+                });
+                succeeded++;
+            } else {
+                failed++;
+            }
+        }
+
+        // 尽量切回原对话
+        const origId = extractChatId(originalPath);
+        if (origId && extractChatId(location.pathname) !== origId) {
+            const origEl = findConversationByChatId(getSidebarRoot(), origId);
+            if (origEl) origEl.click();
+        }
+
+        const cancelled = state.batchState.cancelled;
+        emitBatchProgress({
+            jobId,
+            action: 'hydrate',
+            current: total,
+            total,
+            succeeded,
+            failed,
+            cancelled,
+            done: true,
+        });
+        showToast(
+            cancelled ? `已停止同步正文（完成 ${succeeded}/${total}）` : `正文补全完成：成功 ${succeeded} 条`,
+            cancelled ? 'warn' : 'success'
+        );
+        return { ok: true, succeeded, failed, total, cancelled };
+    }
+
+    async function runBatchOperation({
+        action,
+        chatIds = [],
+        scope = 'selected',
+        tag = undefined,
+        position = undefined,
+        alsoRemoveTags = false,
+        forceReapply = false,
+        jobId = `job_${Date.now()}`,
+    }) {
+        if (state.batchState.running) {
+            showToast('已有批量任务正在运行，请稍候或先停止。', 'warn');
+            return { ok: false, reason: 'batch_busy' };
+        }
+
+        state.batchState = { running: true, cancelled: false, jobId };
+        try {
+            let targets = (chatIds || []).map(canonicalChatId).filter(Boolean);
+
+            if (scope === 'untimestamped') {
+                await ensureSidebarExpanded();
+                const items = getConversationListElements(getSidebarRoot(), true);
+                targets = [];
+                for (const el of items) {
+                    const id = getElementChatId(el);
+                    const title = extractCleanTitle(el);
+                    if (id && title && !PLACEHOLDER_TITLES.has(title.toLowerCase()) && !hasTimestamp(title, state.settings)) {
+                        targets.push(id);
+                    }
+                }
+            }
+
+            if (targets.length === 0) {
+                emitBatchProgress({ jobId, action, current: 0, total: 0, succeeded: 0, failed: 0, skipped: 0, done: true });
+                showToast('没有需要处理的对话。', 'info');
+                return { ok: true, total: 0, succeeded: 0, failed: 0, skipped: 0 };
+            }
+
+            if (action === 'hydrate') {
+                return await hydrateChatsFromSidebar(targets, jobId);
+            }
+
+            let succeeded = 0;
+            let skipped = 0;
+            let failed = 0;
+            const total = targets.length;
+
+            for (let i = 0; i < total; i++) {
+                if (state.batchState.cancelled) break;
+                const id = targets[i];
+
+                emitBatchProgress({
+                    jobId,
+                    action,
+                    current: i + 1,
+                    total,
+                    succeeded,
+                    skipped,
+                    failed,
+                    done: false,
+                    currentChatId: id,
+                });
+
+                let res;
+                if (action === 'add_timestamp') {
+                    res = await renameConversationWithTimestamp(id, {
+                        manual: false,
+                        tag,
+                        position,
+                        forceReapply,
+                        allowScrollSearch: true,
+                    });
+                } else if (action === 'remove_timestamp') {
+                    res = await removeTimestampFromChat(id, {
+                        manual: false,
+                        alsoRemoveTags,
+                        allowScrollSearch: true,
+                    });
+                } else if (action === 'set_tag') {
+                    res = await setChatTagOnPage(id, {
+                        tag,
+                        position,
+                        manual: false,
+                        allowScrollSearch: true,
+                    });
+                }
+
+                if (res?.ok && res.skipped) skipped++;
+                else if (res?.ok) succeeded++;
+                else failed++;
+
+                await sleep(320);
+            }
+
+            const cancelled = state.batchState.cancelled;
+            await syncVisibleChatsToStorage();
+            emitBatchProgress({
+                jobId,
+                action,
+                current: total,
+                total,
+                succeeded,
+                skipped,
+                failed,
+                cancelled,
+                done: true,
+            });
+            showToast(
+                `${cancelled ? '已停止批量操作' : '批量操作完成'}：成功 ${succeeded}，跳过 ${skipped}，未找到/失败 ${failed}`,
+                failed > 0 && succeeded === 0 ? 'warn' : 'success',
+                4200
+            );
+            return { ok: true, total, succeeded, skipped, failed, cancelled };
+        } finally {
+            state.batchState.running = false;
+            state.batchState.cancelled = false;
         }
     }
 
@@ -768,7 +1263,7 @@
                 const title = extractCleanTitle(convEl);
                 const isValidTitle = title && !PLACEHOLDER_TITLES.has(title.toLowerCase());
                 if (isValidTitle) {
-                    if (hasTimestampPrefix(title, state.settings)) {
+                    if (hasTimestamp(title, state.settings)) {
                         await markChatProcessed(chatId);
                         state.processedIds.add(chatId);
                         return;
@@ -792,10 +1287,15 @@
     function handleRouteChange(nextPath) {
         if (nextPath === state.currentPath) return;
         state.currentPath = nextPath;
+        state.routeChangedAt = Date.now();
 
         const nextChatId = extractChatId(nextPath);
         const nextIsNewChat = isNewChatPath(nextPath);
-        scheduleSync(1200);
+
+        // 路由切换后分阶段同步，避免在 DOM 刚切换/流式加载中漏抓正文
+        scheduleSync(700);
+        setTimeout(() => syncVisibleChatsToStorage(), 1800);
+        setTimeout(() => syncVisibleChatsToStorage(), 4000);
 
         if (nextIsNewChat) {
             cancelActiveWatch();
@@ -845,37 +1345,27 @@
             renameConversationWithTimestamp(extractChatId(location.pathname), { manual: true });
         });
 
-        const archiveBtn = createEl('button', {
+        const removeBtn = createEl('button', {
             type: 'button',
-            title: '归档/取消归档当前对话',
-            textContent: '📦 归档',
+            title: '撤回或移除当前对话已添加的时间戳',
+            textContent: '↩️ 移除时间戳',
         });
-        archiveBtn.addEventListener('click', async () => {
-            const chatId = extractChatId(location.pathname);
-            if (!chatId) {
-                showToast('请先打开一个对话再归档。', 'warn');
-                return;
-            }
-            const nextArchived = !state.archivedIds.has(chatId);
-            await sendRuntimeMessage({ type: 'SET_ARCHIVED', ids: [chatId], archived: nextArchived });
-            if (nextArchived) state.archivedIds.add(chatId);
-            else state.archivedIds.delete(chatId);
-            applyArchiveVisibilityToSidebar();
-            showToast(nextArchived ? '已归档当前对话（可在管理面板恢复）' : '已取消归档', 'success');
+        removeBtn.addEventListener('click', () => {
+            removeTimestampFromChat(extractChatId(location.pathname), { manual: true, alsoRemoveTags: false });
         });
 
         const managerBtn = createEl('button', {
             type: 'button',
-            title: '打开对话管理、搜索与导出中心 (Alt+Shift+M)',
+            title: '打开对话管理、标签分类与导出中心 (Alt+Shift+M)',
             textContent: '📋 管理面板',
         });
         managerBtn.addEventListener('click', () => {
-            syncVisibleChatsToStorage().then(() => {
+            syncVisibleChatsToStorage({ forceMessages: true }).then(() => {
                 sendRuntimeMessage({ type: 'OPEN_DASHBOARD' });
             });
         });
 
-        wrap = createEl('div', { id: 'gemini-ts-floating-wrap' }, [renameBtn, archiveBtn, managerBtn]);
+        wrap = createEl('div', { id: 'gemini-ts-floating-wrap' }, [renameBtn, removeBtn, managerBtn]);
         document.body.appendChild(wrap);
     }
 
@@ -906,7 +1396,9 @@
                 }
                 if (e.altKey && e.shiftKey && e.code === 'KeyM') {
                     e.preventDefault();
-                    syncVisibleChatsToStorage().then(() => sendRuntimeMessage({ type: 'OPEN_DASHBOARD' }));
+                    syncVisibleChatsToStorage({ forceMessages: true }).then(() =>
+                        sendRuntimeMessage({ type: 'OPEN_DASHBOARD' })
+                    );
                     return;
                 }
                 if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
@@ -918,7 +1410,7 @@
                             target.closest?.('rich-textarea, [role="textbox"]'))
                     ) {
                         state.lastPromptSubmitTime = Date.now();
-                        scheduleSync(3500);
+                        scheduleSync(2500);
                     }
                 }
             },
@@ -933,7 +1425,7 @@
                 const aria = (btn.getAttribute('aria-label') || '').toLowerCase();
                 if (aria.includes('发送') || aria.includes('send') || btn.classList.contains('send-button')) {
                     state.lastPromptSubmitTime = Date.now();
-                    scheduleSync(3500);
+                    scheduleSync(2500);
                 }
             },
             true
@@ -946,7 +1438,7 @@
         setInterval(() => handleRouteChange(location.pathname), ROUTE_POLL_INTERVAL_MS);
 
         const observer = new MutationObserver(() => {
-            scheduleSync(1000);
+            scheduleSync(700);
         });
         observer.observe(document.body, { childList: true, subtree: true });
     }
@@ -954,13 +1446,30 @@
     function bindExtensionMessages() {
         chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
             if (!msg || typeof msg !== 'object') return false;
+
             if (msg.type === 'TRIGGER_RENAME_CURRENT') {
                 renameConversationWithTimestamp(extractChatId(location.pathname), { manual: true }).then(sendResponse);
                 return true;
             }
-            if (msg.type === 'SYNC_NOW') {
-                syncVisibleChatsToStorage().then(() => sendResponse({ ok: true }));
+            if (msg.type === 'TRIGGER_REMOVE_CURRENT') {
+                removeTimestampFromChat(extractChatId(location.pathname), {
+                    manual: true,
+                    alsoRemoveTags: Boolean(msg.alsoRemoveTags),
+                }).then(sendResponse);
                 return true;
+            }
+            if (msg.type === 'SYNC_NOW') {
+                syncVisibleChatsToStorage({ forceMessages: true }).then(() => sendResponse({ ok: true }));
+                return true;
+            }
+            if (msg.type === 'BATCH_OPERATION') {
+                runBatchOperation(msg).then(sendResponse);
+                return true;
+            }
+            if (msg.type === 'CANCEL_BATCH') {
+                state.batchState.cancelled = true;
+                sendResponse({ ok: true });
+                return false;
             }
             return false;
         });
@@ -970,12 +1479,10 @@
             if (changes[STORAGE_KEYS.SETTINGS]) {
                 state.settings = { ...ns.DEFAULT_SETTINGS, ...(changes[STORAGE_KEYS.SETTINGS].newValue || {}) };
                 syncFloatingBar();
-                applyArchiveVisibilityToSidebar();
             }
-            if (changes[STORAGE_KEYS.ARCHIVED_IDS]) {
-                const list = changes[STORAGE_KEYS.ARCHIVED_IDS].newValue || [];
-                state.archivedIds = new Set(list.map(canonicalChatId));
-                applyArchiveVisibilityToSidebar();
+            if (changes[STORAGE_KEYS.PROCESSED_IDS]) {
+                const list = changes[STORAGE_KEYS.PROCESSED_IDS].newValue || [];
+                state.processedIds = new Set(list.map(canonicalChatId));
             }
         });
     }
@@ -989,18 +1496,13 @@
         bindExtensionMessages();
         bindUiAndRouteTrackers();
 
-        const [settings, processed, archived] = await Promise.all([
-            getSettings(),
-            getProcessedIds(),
-            getArchivedIds(),
-        ]);
+        const [settings, processed] = await Promise.all([getSettings(), getProcessedIds()]);
         state.settings = settings;
         state.processedIds = new Set(processed.map(canonicalChatId));
-        state.archivedIds = new Set(archived.map(canonicalChatId));
 
         syncFloatingBar();
         scanInitialInlineScripts();
-        scheduleSync(800);
+        scheduleSync(700);
         log('Gemini 扩展内容脚本已初始化', { currentPath: state.currentPath });
     }
 

@@ -31,12 +31,19 @@
 
     async function getSettings() {
         const res = await storageGet([STORAGE_KEYS.SETTINGS]);
-        return { ...DEFAULT_SETTINGS, ...(res[STORAGE_KEYS.SETTINGS] || {}) };
+        const merged = { ...DEFAULT_SETTINGS, ...(res[STORAGE_KEYS.SETTINGS] || {}) };
+        if (!Array.isArray(merged.tagList)) {
+            merged.tagList = [...DEFAULT_SETTINGS.tagList];
+        }
+        return merged;
     }
 
     async function saveSettings(patch) {
         const current = await getSettings();
         const next = { ...current, ...patch };
+        if (Array.isArray(next.tagList)) {
+            next.tagList = Array.from(new Set(next.tagList.map((t) => String(t || '').trim()).filter(Boolean)));
+        }
         await storageSet({ [STORAGE_KEYS.SETTINGS]: next });
         return next;
     }
@@ -58,33 +65,17 @@
         await storageSet({ [STORAGE_KEYS.PROCESSED_IDS]: list });
     }
 
+    async function unmarkChatProcessed(rawIds) {
+        const targets = new Set((Array.isArray(rawIds) ? rawIds : [rawIds]).map(canonicalChatId).filter(Boolean));
+        if (targets.size === 0) return;
+        const list = (await getProcessedIds()).filter((x) => !targets.has(canonicalChatId(x)));
+        await storageSet({ [STORAGE_KEYS.PROCESSED_IDS]: list });
+    }
+
     async function getChatsMap() {
         const res = await storageGet([STORAGE_KEYS.CHATS]);
         const map = res[STORAGE_KEYS.CHATS];
         return map && typeof map === 'object' ? map : {};
-    }
-
-    async function getArchivedIds() {
-        const res = await storageGet([STORAGE_KEYS.ARCHIVED_IDS]);
-        const list = res[STORAGE_KEYS.ARCHIVED_IDS];
-        return Array.isArray(list) ? list.map(canonicalChatId).filter(Boolean) : [];
-    }
-
-    async function setArchivedIds(ids) {
-        const unique = Array.from(new Set((ids || []).map(canonicalChatId).filter(Boolean)));
-        await storageSet({ [STORAGE_KEYS.ARCHIVED_IDS]: unique });
-        return unique;
-    }
-
-    async function setChatArchived(rawIds, archived) {
-        const targets = (Array.isArray(rawIds) ? rawIds : [rawIds]).map(canonicalChatId).filter(Boolean);
-        if (targets.length === 0) return [];
-        const current = new Set(await getArchivedIds());
-        for (const id of targets) {
-            if (archived) current.add(id);
-            else current.delete(id);
-        }
-        return setArchivedIds(Array.from(current));
     }
 
     function pickEarlierTimestamp(a, b) {
@@ -97,22 +88,61 @@
         return nums.length ? Math.max(...nums) : null;
     }
 
+    function messagesCharScore(msgs) {
+        if (!Array.isArray(msgs)) return 0;
+        let sum = 0;
+        for (const m of msgs) {
+            sum += (m?.content?.length || 0) + (m?.thinking?.length || 0);
+        }
+        return sum;
+    }
+
+    function messagesEqual(a, b) {
+        const listA = Array.isArray(a) ? a : [];
+        const listB = Array.isArray(b) ? b : [];
+        if (listA.length !== listB.length) return false;
+        for (let i = 0; i < listA.length; i++) {
+            if (
+                listA[i]?.role !== listB[i]?.role ||
+                (listA[i]?.content || '') !== (listB[i]?.content || '') ||
+                (listA[i]?.thinking || '') !== (listB[i]?.thinking || '')
+            ) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     function mergeChatRecord(existing, incoming) {
         const id = canonicalChatId(incoming.id || existing?.id);
         const now = Date.now();
-        const mergedMessages =
-            Array.isArray(incoming.messages) && incoming.messages.length > 0
-                ? incoming.messages
-                : existing?.messages || [];
+        const existingMsgs = Array.isArray(existing?.messages) ? existing.messages : [];
+        const incomingMsgs = Array.isArray(incoming.messages) ? incoming.messages : [];
+
+        // 防止短暂加载空数组或明显残缺的骨架覆盖已有完整正文；若强制同步或内容更完整则更新
+        let mergedMessages = existingMsgs;
+        if (incomingMsgs.length > 0) {
+            const shouldReplace =
+                incoming.forceMessages === true ||
+                existingMsgs.length === 0 ||
+                incomingMsgs.length > existingMsgs.length ||
+                (incomingMsgs.length === existingMsgs.length &&
+                    messagesCharScore(incomingMsgs) >= messagesCharScore(existingMsgs));
+            if (shouldReplace) {
+                mergedMessages = incomingMsgs;
+            }
+        }
 
         const createdAt = pickEarlierTimestamp(existing?.createdAt, incoming.createdAt);
-        const updatedAt = pickLaterTimestamp(existing?.updatedAt, incoming.updatedAt) || createdAt || existing?.lastSeenAt || now;
+        const updatedAt =
+            pickLaterTimestamp(existing?.updatedAt, incoming.updatedAt) || createdAt || existing?.lastSeenAt || now;
         const firstSeenAt = pickEarlierTimestamp(existing?.firstSeenAt, incoming.firstSeenAt || now) || now;
 
         const title =
-            incoming.title && incoming.title.trim()
-                ? incoming.title.trim()
-                : existing?.title || '未命名对话';
+            incoming.title && incoming.title.trim() ? incoming.title.trim() : existing?.title || '未命名对话';
+
+        const lastRename =
+            incoming.lastRename !== undefined ? incoming.lastRename : existing?.lastRename || null;
 
         return {
             id,
@@ -125,6 +155,7 @@
             timestampSource: incoming.timestampSource || existing?.timestampSource || (createdAt ? 'api' : 'observed'),
             messages: mergedMessages,
             messageCount: mergedMessages.length || incoming.messageCount || existing?.messageCount || 0,
+            lastRename,
         };
     }
 
@@ -144,7 +175,8 @@
                 prev.createdAt !== next.createdAt ||
                 prev.updatedAt !== next.updatedAt ||
                 prev.url !== next.url ||
-                (prev.messages?.length || 0) !== (next.messages?.length || 0)
+                JSON.stringify(prev.lastRename || null) !== JSON.stringify(next.lastRename || null) ||
+                !messagesEqual(prev.messages, next.messages)
             ) {
                 map[id] = next;
                 changed = true;
@@ -164,11 +196,7 @@
         for (const id of targets) {
             delete map[id];
         }
-        const archived = (await getArchivedIds()).filter((id) => !targets.has(id));
-        await storageSet({
-            [STORAGE_KEYS.CHATS]: map,
-            [STORAGE_KEYS.ARCHIVED_IDS]: archived,
-        });
+        await storageSet({ [STORAGE_KEYS.CHATS]: map });
     }
 
     ns.storage = {
@@ -179,10 +207,8 @@
         saveSettings,
         getProcessedIds,
         markChatProcessed,
+        unmarkChatProcessed,
         getChatsMap,
-        getArchivedIds,
-        setArchivedIds,
-        setChatArchived,
         upsertChats,
         deleteChats,
     };

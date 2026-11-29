@@ -2,17 +2,24 @@
     'use strict';
 
     const ns = (root.GeminiExt = root.GeminiExt || {});
-    const { FORMAT_PRESETS, DEFAULT_SETTINGS } = ns;
+    const { FORMAT_PRESETS, TAG_STYLES, DEFAULT_SETTINGS } = ns;
 
     const MIN_PLAUSIBLE_SEC = 1672531200; // 2023-01-01T00:00:00Z
     const MAX_PLAUSIBLE_SEC = 2524608000; // 2050-01-01T00:00:00Z
 
-    const TIMESTAMP_PREFIX_PATTERNS = [
-        /^\[\d{2,4}[-/年]\d{1,2}[-/月]\d{1,2}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?\]\s*/,
-        /^\[\d{1,2}[-/]\d{1,2}\s+\d{2}:\d{2}(?::\d{2})?\]\s*/,
-        /^\d{4}[-/]\d{1,2}[-/]\d{1,2}\s+\d{2}:\d{2}(?::\d{2})?\s*[|｜\-–—]\s*/,
-        /^\d{6,8}[_-]\d{4,6}\s+/,
+    // 单个时间戳核心正则（不带 ^ / $，用于构造前缀与后缀匹配）
+    const CORE_TIMESTAMP_PATTERNS = [
+        '\\[\\d{2,4}[-/年]\\d{1,2}[-/月]\\d{1,2}[日]?(?:\\s+\\d{1,2}:\\d{2}(?::\\d{2})?)?\\]',
+        '\\[\\d{1,2}[-/]\\d{1,2}\\s+\\d{2}:\\d{2}(?::\\d{2})?\\]',
+        '\\d{4}[-/]\\d{1,2}[-/]\\d{1,2}\\s+\\d{2}:\\d{2}(?::\\d{2})?(?:\\s*[|｜\\-–—])?',
+        '\\d{4}年\\d{1,2}月\\d{1,2}日(?:\\s+\\d{1,2}:\\d{2}(?::\\d{2})?)?',
+        '\\d{6,8}[_-]\\d{4,6}',
     ];
+
+    const PREFIX_REGEXES = CORE_TIMESTAMP_PATTERNS.map((p) => new RegExp(`^${p}(?:\\s+|(?=[【\\[(#])|$)`));
+    const SUFFIX_REGEXES = CORE_TIMESTAMP_PATTERNS.map(
+        (p) => new RegExp(`(?:^|\\s+|(?<=[】\\])]))(?:[|｜\\-–—]\\s*)?${p}$`)
+    );
 
     function pad2(n) {
         return String(n).padStart(2, '0');
@@ -24,10 +31,11 @@
 
     function getActiveTemplate(settings) {
         const s = settings || DEFAULT_SETTINGS;
-        if (s.formatKey === 'custom') {
-            return s.customTemplate || DEFAULT_SETTINGS.customTemplate;
-        }
-        return (FORMAT_PRESETS[s.formatKey] || FORMAT_PRESETS.bracket_hm).template;
+        const tpl =
+            s.formatKey === 'custom'
+                ? s.customTemplate || DEFAULT_SETTINGS.customTemplate
+                : (FORMAT_PRESETS[s.formatKey] || FORMAT_PRESETS.bracket_hm).template;
+        return String(tpl || DEFAULT_SETTINGS.customTemplate).trim();
     }
 
     function formatTimestamp(input = new Date(), template = getActiveTemplate()) {
@@ -43,7 +51,57 @@
             mm: pad2(safeDate.getMinutes()),
             ss: pad2(safeDate.getSeconds()),
         };
-        return template.replace(/YYYY|YY|MM|DD|HH|mm|ss/g, (t) => tokens[t]);
+        return String(template || '').trim().replace(/YYYY|YY|MM|DD|HH|mm|ss/g, (t) => tokens[t]);
+    }
+
+    function formatTag(tag, tagStyle = DEFAULT_SETTINGS.tagStyle) {
+        const clean = String(tag || '').trim();
+        if (!clean) return '';
+        const style = TAG_STYLES[tagStyle] || TAG_STYLES.bracket;
+        return `${style.open}${clean}${style.close}`;
+    }
+
+    function getTagList(settings) {
+        const raw = settings?.tagList;
+        if (!Array.isArray(raw)) return [...(ns.DEFAULT_TAGS || [])];
+        return Array.from(new Set(raw.map((t) => String(t || '').trim()).filter(Boolean)));
+    }
+
+    function buildTagVariantsRegex(tag) {
+        const escaped = escapeRegExp(tag);
+        // 支持 [tag]、【tag】、(tag)、#tag 四种样式（允许与时间戳括号紧邻）
+        return new RegExp(
+            `(?:^|[\\s\\]】)])(\\[${escaped}\\]|【${escaped}】|\\(${escaped}\\)|#${escaped})(?=$|[\\s\\[【(#])`,
+            'g'
+        );
+    }
+
+    function extractTagsFromTitle(title, settings) {
+        if (!title) return [];
+        const tagList = getTagList(settings);
+        const found = [];
+        for (const tag of tagList) {
+            const re = buildTagVariantsRegex(tag);
+            if (re.test(title)) {
+                found.push(tag);
+            }
+        }
+        return found;
+    }
+
+    function stripTagsFromTitle(title, settings) {
+        if (!title) return '';
+        let out = String(title).trim();
+        const tagList = getTagList(settings);
+        for (const tag of tagList) {
+            const escaped = escapeRegExp(tag);
+            const re = new RegExp(
+                `(^|[\\s\\]】)])(?:\\[${escaped}\\]|【${escaped}】|\\(${escaped}\\)|#${escaped})(?=$|[\\s\\[【(#])`,
+                'g'
+            );
+            out = out.replace(re, '$1 ');
+        }
+        return out.replace(/\s+/g, ' ').trim();
     }
 
     function formatDisplayDate(ms) {
@@ -60,42 +118,190 @@
         return `${pad2(d.getMonth() + 1)}/${pad2(d.getDate())}/${d.getFullYear()}`;
     }
 
-    function templateToRegex(template) {
-        const pattern = escapeRegExp(template).replace(/YYYY|YY|MM|DD|HH|mm|ss/g, (t) =>
+    function templateToCorePattern(template) {
+        return escapeRegExp(String(template || '').trim()).replace(/YYYY|YY|MM|DD|HH|mm|ss/g, (t) =>
             t === 'YYYY' ? '\\d{4}' : '\\d{2}'
         );
-        return new RegExp('^' + pattern.trimStart());
     }
 
-    function hasTimestampPrefix(title, settings) {
-        if (!title) return false;
-        const trimmed = title.trim();
-        if (TIMESTAMP_PREFIX_PATTERNS.some((re) => re.test(trimmed))) {
-            return true;
-        }
+    function templateToRegex(template) {
+        return new RegExp(`^${templateToCorePattern(template)}`);
+    }
+
+    function matchTimestampEdge(title, settings) {
+        if (!title) return null;
+        const trimmed = String(title).trim();
+
+        const tryPatterns = (patterns, position) => {
+            for (const re of patterns) {
+                const m = trimmed.match(re);
+                if (m) {
+                    const matched = m[0].trim();
+                    const rest = (
+                        position === 'prefix'
+                            ? trimmed.slice(m[0].length)
+                            : trimmed.slice(0, trimmed.length - m[0].length)
+                    ).trim();
+                    return { position, matched, rest };
+                }
+            }
+            return null;
+        };
+
+        // 1. 先检查自定义模板（首/尾）
         try {
-            return templateToRegex(getActiveTemplate(settings)).test(trimmed);
+            const core = templateToCorePattern(getActiveTemplate(settings));
+            if (core) {
+                const customPrefix = new RegExp(`^${core}(?:\\s+|$)`);
+                const customSuffix = new RegExp(`(?:^|\\s+)${core}$`);
+                const hit =
+                    tryPatterns([customPrefix], 'prefix') || tryPatterns([customSuffix], 'suffix');
+                if (hit) return hit;
+            }
         } catch {
-            return false;
+            // ignore
         }
+
+        // 2. 检查内置前缀格式，再检查内置后缀格式
+        const prefixHit = tryPatterns(PREFIX_REGEXES, 'prefix');
+        if (prefixHit) return prefixHit;
+
+        const suffixHit = tryPatterns(SUFFIX_REGEXES, 'suffix');
+        if (suffixHit) return suffixHit;
+
+        // 3. 若标题先带了标签再带时间戳（例如 "[学习] [2026-11-28 23:26] 标题" 或 "标题 [学习] [2026-11-28 23:26]"），剥去标签后重试
+        const withoutTags = stripTagsFromTitle(trimmed, settings);
+        if (withoutTags && withoutTags !== trimmed) {
+            return matchTimestampEdge(withoutTags, settings);
+        }
+
+        return null;
     }
 
-    function stripTimestampPrefix(title) {
+    function hasTimestamp(title, settings) {
+        return Boolean(matchTimestampEdge(title, settings));
+    }
+
+    function buildKnownTagUnitPattern(settings) {
+        const tagList = getTagList(settings);
+        if (tagList.length === 0) return null;
+        const alts = tagList.map((tag) => {
+            const e = escapeRegExp(tag);
+            return `(?:\\[${e}\\]|【${e}】|\\(${e}\\)|#${e})`;
+        });
+        return `(?:${alts.join('|')})`;
+    }
+
+    function stripTimestamp(title, settings) {
         if (!title) return '';
-        let out = title.trim();
-        for (const re of TIMESTAMP_PREFIX_PATTERNS) {
-            out = out.replace(re, '');
+        let out = String(title).trim();
+        const tagUnit = buildKnownTagUnitPattern(settings);
+        const corePatterns = [...CORE_TIMESTAMP_PATTERNS];
+        try {
+            const core = templateToCorePattern(getActiveTemplate(settings));
+            if (core) corePatterns.unshift(core);
+        } catch {
+            // ignore
         }
-        return out.trim();
+
+        const leadingTagsRe = tagUnit ? `(?:${tagUnit}\\s*)*` : '';
+        const trailingTagsRe = tagUnit ? `(?:\\s*${tagUnit})*` : '';
+
+        for (let i = 0; i < 2; i++) {
+            let changed = false;
+            for (const core of corePatterns) {
+                const prefixRe = new RegExp(`^(${leadingTagsRe})${core}(?:\\s+|(?=[【\\[(#])|$)`);
+                const suffixRe = new RegExp(
+                    `(?:^|\\s+|(?<=[】\\])]))(?:[|｜\\-–—]\\s*)?${core}(${trailingTagsRe})$`
+                );
+
+                let next = out.replace(prefixRe, '$1 ').replace(/\s+/g, ' ').trim();
+                if (next === out) {
+                    next = out.replace(suffixRe, ' $1').replace(/\s+/g, ' ').trim();
+                }
+                if (next !== out) {
+                    out = next;
+                    changed = true;
+                }
+            }
+            if (!changed) break;
+        }
+        return out.replace(/^[|｜\-–—]\s*/, '').replace(/\s*[|｜\-–—]$/, '').trim();
     }
 
-    /** 从带时间戳前缀的标题中解析出毫秒时间戳（用于老对话兜底）。 */
+    function stripTimestampAndTags(title, settings) {
+        const noTs = stripTimestamp(title, settings);
+        const noTags = stripTagsFromTitle(noTs, settings);
+        return stripTimestamp(noTags, settings);
+    }
+
+    /** 解析标题中的所有结构化信息：纯标题、时间戳、位置、标签列表。 */
+    function parseTitleMeta(title, settings) {
+        const raw = String(title || '').trim();
+        const tags = extractTagsFromTitle(raw, settings);
+        const edge = matchTimestampEdge(raw, settings);
+        const cleanTitle = stripTimestampAndTags(raw, settings) || raw;
+        const parsedMs = parseTimestampFromTitle(raw);
+        return {
+            rawTitle: raw,
+            cleanTitle,
+            hasTimestamp: Boolean(edge),
+            timestampText: edge ? edge.matched : '',
+            timestampPosition: edge ? edge.position : null,
+            parsedMs,
+            tags,
+        };
+    }
+
+    /** 构造带时间戳和可选标签的新标题（支持前缀/后缀位置）。 */
+    function buildFormattedTitle({
+        rawTitle,
+        timestampMs = Date.now(),
+        settings = DEFAULT_SETTINGS,
+        tag = undefined,
+        includeTimestamp = true,
+        position = undefined,
+        preserveExistingTags = false,
+    }) {
+        const s = { ...DEFAULT_SETTINGS, ...(settings || {}) };
+        const meta = parseTitleMeta(rawTitle, s);
+        const coreTitle = meta.cleanTitle || String(rawTitle || '').trim();
+
+        const effectiveTag =
+            tag !== undefined
+                ? String(tag || '').trim()
+                : preserveExistingTags && meta.tags.length > 0
+                  ? meta.tags[0]
+                  : String(s.defaultTag || '').trim();
+
+        const timePart = includeTimestamp ? formatTimestamp(timestampMs, getActiveTemplate(s)).trim() : '';
+        const tagPart = effectiveTag ? formatTag(effectiveTag, s.tagStyle) : '';
+
+        // 当用户只选后缀且模板末尾带 '|'（如 YYYY-MM-DD HH:mm |）时，把 '|' 改成前置分隔或去掉尾部 '|' 更美观
+        let normalizedTimePart = timePart;
+        const pos = position || s.position || 'prefix';
+        if (pos === 'suffix' && normalizedTimePart.endsWith('|')) {
+            normalizedTimePart = normalizedTimePart.replace(/\s*\|$/, '').trim();
+        }
+
+        const badgeParts = [normalizedTimePart, tagPart].filter(Boolean).join(' ').trim();
+        if (!badgeParts) return coreTitle;
+
+        if (pos === 'suffix') {
+            return `${coreTitle} ${badgeParts}`.replace(/\s+/g, ' ').trim();
+        }
+        return `${badgeParts} ${coreTitle}`.replace(/\s+/g, ' ').trim();
+    }
+
+    /** 从带时间戳（前缀或后缀）的标题中解析出毫秒时间戳。 */
     function parseTimestampFromTitle(title) {
         if (!title) return null;
-        const trimmed = title.trim();
+        const trimmed = String(title).trim();
 
-        // [2026-11-28 23:26] or 2026-11-28 23:26 | or [2026/11/28 23:26:45]
-        let m = trimmed.match(/^\[?(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})[日]?(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?\]?/);
+        // 匹配任意位置的 YYYY-MM-DD HH:mm[:ss] 或 YYYY年MM月DD日 HH:mm
+        let m = trimmed.match(
+            /(?:^|\s)\[?(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})[日]?(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?\]?(?=\s|$|\|)/
+        );
         if (m) {
             const d = new Date(
                 Number(m[1]),
@@ -106,11 +312,11 @@
                 Number(m[6] || 0)
             );
             const ms = d.getTime();
-            return Number.isNaN(ms) ? null : ms;
+            if (!Number.isNaN(ms)) return ms;
         }
 
         // 20261128_2326
-        m = trimmed.match(/^(\d{4})(\d{2})(\d{2})[_-](\d{2})(\d{2})(\d{2})?\s+/);
+        m = trimmed.match(/(?:^|\s)(\d{4})(\d{2})(\d{2})[_-](\d{2})(\d{2})(\d{2})?(?=\s|$)/);
         if (m) {
             const d = new Date(
                 Number(m[1]),
@@ -121,7 +327,7 @@
                 Number(m[6] || 0)
             );
             const ms = d.getTime();
-            return Number.isNaN(ms) ? null : ms;
+            if (!Number.isNaN(ms)) return ms;
         }
 
         return null;
@@ -166,11 +372,20 @@
         escapeRegExp,
         getActiveTemplate,
         formatTimestamp,
+        formatTag,
+        getTagList,
+        extractTagsFromTitle,
+        stripTagsFromTitle,
         formatDisplayDate,
         formatShortDate,
         templateToRegex,
-        hasTimestampPrefix,
-        stripTimestampPrefix,
+        hasTimestamp,
+        hasTimestampPrefix: hasTimestamp,
+        stripTimestamp,
+        stripTimestampPrefix: stripTimestamp,
+        stripTimestampAndTags,
+        parseTitleMeta,
+        buildFormattedTitle,
         parseTimestampFromTitle,
         normalizeApiTimestamp,
     };

@@ -1,37 +1,48 @@
 (function () {
     'use strict';
 
-    const { FORMAT_PRESETS, DEFAULT_SETTINGS } = globalThis.GeminiExt;
-    const { formatTimestamp } = globalThis.GeminiExt.timestamp;
-    const { getSettings, saveSettings, getChatsMap, getArchivedIds } = globalThis.GeminiExt.storage;
+    const { FORMAT_PRESETS, TAG_STYLES, POSITION_OPTIONS, DEFAULT_SETTINGS } = globalThis.GeminiExt;
+    const { buildFormattedTitle, hasTimestamp, getTagList } = globalThis.GeminiExt.timestamp;
+    const { getSettings, saveSettings, getChatsMap } = globalThis.GeminiExt.storage;
 
     const els = {
         statsLine: document.getElementById('stats-line'),
         statusMsg: document.getElementById('status-msg'),
         btnOpenDashboard: document.getElementById('btn-open-dashboard'),
         btnRenameCurrent: document.getElementById('btn-rename-current'),
+        btnRemoveCurrent: document.getElementById('btn-remove-current'),
+        btnBatchUntimestamped: document.getElementById('btn-batch-untimestamped'),
         btnSyncNow: document.getElementById('btn-sync-now'),
         optEnabled: document.getElementById('opt-enabled'),
         optPreferCaptured: document.getElementById('opt-prefer-captured'),
-        optHideArchived: document.getElementById('opt-hide-archived'),
         optFloating: document.getElementById('opt-floating'),
         optDebug: document.getElementById('opt-debug'),
         optFormat: document.getElementById('opt-format'),
+        optPosition: document.getElementById('opt-position'),
         customWrap: document.getElementById('custom-wrap'),
         optCustom: document.getElementById('opt-custom'),
+        optDefaultTag: document.getElementById('opt-default-tag'),
+        optTagStyle: document.getElementById('opt-tag-style'),
+        newTagInput: document.getElementById('new-tag-input'),
+        btnAddTag: document.getElementById('btn-add-tag'),
+        tagChips: document.getElementById('tag-chips'),
         previewText: document.getElementById('preview-text'),
         optDelay: document.getElementById('opt-delay'),
     };
+
+    let currentSettings = { ...DEFAULT_SETTINGS };
 
     function setStatus(text) {
         els.statusMsg.textContent = text || '';
     }
 
     async function refreshStats() {
-        const [chatsMap, archivedIds] = await Promise.all([getChatsMap(), getArchivedIds()]);
-        const total = Object.keys(chatsMap).length;
-        const archived = archivedIds.length;
-        els.statsLine.textContent = `已索引 ${total} 条对话 · 已归档 ${archived} 条`;
+        const chatsMap = await getChatsMap();
+        const list = Object.values(chatsMap);
+        const total = list.length;
+        const tsCount = list.filter((c) => hasTimestamp(c.title, currentSettings)).length;
+        const bodyCount = list.filter((c) => Array.isArray(c.messages) && c.messages.length > 0).length;
+        els.statsLine.textContent = `已索引 ${total} 条 · 已加时间戳 ${tsCount} 条 · 有正文 ${bodyCount} 条`;
     }
 
     async function getActiveGeminiTab() {
@@ -56,29 +67,95 @@
         });
     }
 
-    function updatePreview() {
-        const key = els.optFormat.value;
-        els.customWrap.style.display = key === 'custom' ? 'flex' : 'none';
-        const tpl =
-            key === 'custom'
-                ? els.optCustom.value || DEFAULT_SETTINGS.customTemplate
-                : (FORMAT_PRESETS[key] || FORMAT_PRESETS.bracket_hm).template;
-        els.previewText.textContent = `${formatTimestamp(new Date(), tpl)}量子力学基础介绍`;
+    function renderTagOptionsAndChips() {
+        const tags = getTagList(currentSettings);
+        const prevVal = currentSettings.defaultTag || '';
+
+        els.optDefaultTag.textContent = '';
+        const emptyOpt = document.createElement('option');
+        emptyOpt.value = '';
+        emptyOpt.textContent = '不附加标签（仅时间戳）';
+        els.optDefaultTag.appendChild(emptyOpt);
+
+        for (const tag of tags) {
+            const opt = document.createElement('option');
+            opt.value = tag;
+            opt.textContent = tag;
+            els.optDefaultTag.appendChild(opt);
+        }
+        els.optDefaultTag.value = tags.includes(prevVal) ? prevVal : '';
+
+        els.tagChips.textContent = '';
+        for (const tag of tags) {
+            const chip = document.createElement('span');
+            chip.className = 'tag-chip';
+            const label = document.createElement('span');
+            label.textContent = tag;
+            const delBtn = document.createElement('button');
+            delBtn.type = 'button';
+            delBtn.title = `删除标签「${tag}」`;
+            delBtn.textContent = '×';
+            delBtn.addEventListener('click', async () => {
+                const nextList = getTagList(currentSettings).filter((t) => t !== tag);
+                const nextDefault = currentSettings.defaultTag === tag ? '' : currentSettings.defaultTag;
+                currentSettings = await saveSettings({ tagList: nextList, defaultTag: nextDefault });
+                renderTagOptionsAndChips();
+                updatePreview();
+                setStatus(`已删除标签「${tag}」`);
+            });
+            chip.append(label, delBtn);
+            els.tagChips.appendChild(chip);
+        }
     }
 
-    async function persistAllSettings() {
+    function getDraftSettings() {
         const delay = Math.max(500, Math.min(15000, Number(els.optDelay.value) || 2500));
-        await saveSettings({
+        return {
+            ...currentSettings,
             enabled: els.optEnabled.checked,
             preferCapturedTime: els.optPreferCaptured.checked,
-            hideArchivedInSidebar: els.optHideArchived.checked,
             showFloatingButton: els.optFloating.checked,
             debug: els.optDebug.checked,
             formatKey: els.optFormat.value,
             customTemplate: els.optCustom.value || DEFAULT_SETTINGS.customTemplate,
+            position: els.optPosition.value || 'prefix',
+            tagStyle: els.optTagStyle.value || 'bracket',
+            defaultTag: els.optDefaultTag.value || '',
             stabilizeDelayMs: delay,
+        };
+    }
+
+    function updatePreview() {
+        const draft = getDraftSettings();
+        els.customWrap.style.display = draft.formatKey === 'custom' ? 'flex' : 'none';
+        els.previewText.textContent = buildFormattedTitle({
+            rawTitle: '量子力学基础介绍',
+            timestampMs: Date.now(),
+            settings: draft,
         });
+    }
+
+    async function persistAllSettings() {
+        const draft = getDraftSettings();
+        currentSettings = await saveSettings(draft);
         setStatus('设置已保存');
+    }
+
+    async function handleAddTag() {
+        const val = (els.newTagInput.value || '').trim().replace(/\s+/g, '');
+        if (!val) return;
+        const list = getTagList(currentSettings);
+        if (list.includes(val)) {
+            setStatus(`标签「${val}」已存在`);
+            els.newTagInput.value = '';
+            return;
+        }
+        list.push(val);
+        currentSettings = await saveSettings({ tagList: list });
+        els.newTagInput.value = '';
+        renderTagOptionsAndChips();
+        updatePreview();
+        setStatus(`已添加标签「${val}」`);
     }
 
     async function init() {
@@ -88,26 +165,43 @@
             opt.textContent = item.label;
             els.optFormat.appendChild(opt);
         }
+        for (const [key, item] of Object.entries(POSITION_OPTIONS)) {
+            const opt = document.createElement('option');
+            opt.value = key;
+            opt.textContent = item.label;
+            els.optPosition.appendChild(opt);
+        }
+        for (const [key, item] of Object.entries(TAG_STYLES)) {
+            const opt = document.createElement('option');
+            opt.value = key;
+            opt.textContent = item.label;
+            els.optTagStyle.appendChild(opt);
+        }
 
-        const settings = await getSettings();
-        els.optEnabled.checked = settings.enabled;
-        els.optPreferCaptured.checked = settings.preferCapturedTime;
-        els.optHideArchived.checked = settings.hideArchivedInSidebar;
-        els.optFloating.checked = settings.showFloatingButton;
-        els.optDebug.checked = settings.debug;
-        els.optFormat.value = settings.formatKey;
-        els.optCustom.value = settings.customTemplate || DEFAULT_SETTINGS.customTemplate;
-        els.optDelay.value = String(settings.stabilizeDelayMs || 2500);
+        currentSettings = await getSettings();
+        els.optEnabled.checked = currentSettings.enabled;
+        els.optPreferCaptured.checked = currentSettings.preferCapturedTime;
+        els.optFloating.checked = currentSettings.showFloatingButton;
+        els.optDebug.checked = currentSettings.debug;
+        els.optFormat.value = currentSettings.formatKey;
+        els.optPosition.value = currentSettings.position || 'prefix';
+        els.optTagStyle.value = currentSettings.tagStyle || 'bracket';
+        els.optCustom.value = currentSettings.customTemplate || DEFAULT_SETTINGS.customTemplate;
+        els.optDelay.value = String(currentSettings.stabilizeDelayMs || 2500);
+
+        renderTagOptionsAndChips();
         updatePreview();
         await refreshStats();
 
         for (const input of [
             els.optEnabled,
             els.optPreferCaptured,
-            els.optHideArchived,
             els.optFloating,
             els.optDebug,
             els.optFormat,
+            els.optPosition,
+            els.optTagStyle,
+            els.optDefaultTag,
         ]) {
             input.addEventListener('change', () => {
                 updatePreview();
@@ -119,6 +213,14 @@
             persistAllSettings();
         });
         els.optDelay.addEventListener('change', persistAllSettings);
+
+        els.btnAddTag.addEventListener('click', handleAddTag);
+        els.newTagInput.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                handleAddTag();
+            }
+        });
 
         els.btnOpenDashboard.addEventListener('click', async () => {
             const tab = await getActiveGeminiTab();
@@ -136,12 +238,49 @@
                 setStatus('请先打开 https://gemini.google.com/ 页面');
                 return;
             }
-            setStatus('正在触发补加时间戳…');
+            setStatus('正在补加时间戳…');
             const res = await sendTabMessage(tab.id, { type: 'TRIGGER_RENAME_CURRENT' });
             if (res?.ok) {
+                await refreshStats();
                 setStatus(res.skipped ? '当前标题已有时间戳' : `已重命名：${res.newTitle || '成功'}`);
             } else {
                 setStatus('未能在当前标签页重命名，请切换到具体对话页面');
+            }
+        });
+
+        els.btnRemoveCurrent.addEventListener('click', async () => {
+            const tab = await getActiveGeminiTab();
+            if (!tab?.id) {
+                setStatus('请先打开 https://gemini.google.com/ 页面');
+                return;
+            }
+            setStatus('正在移除时间戳…');
+            const res = await sendTabMessage(tab.id, { type: 'TRIGGER_REMOVE_CURRENT' });
+            if (res?.ok) {
+                await refreshStats();
+                setStatus(res.skipped ? '当前标题未检测到时间戳' : `已移除：${res.newTitle || '成功'}`);
+            } else {
+                setStatus('未能移除，请切换到具体对话页面');
+            }
+        });
+
+        els.btnBatchUntimestamped.addEventListener('click', async () => {
+            const tab = await getActiveGeminiTab();
+            if (!tab?.id) {
+                setStatus('请先打开 https://gemini.google.com/ 页面');
+                return;
+            }
+            setStatus('正在批量补加侧边栏未加时间戳对话…');
+            const res = await sendTabMessage(tab.id, {
+                type: 'BATCH_OPERATION',
+                action: 'add_timestamp',
+                scope: 'untimestamped',
+            });
+            await refreshStats();
+            if (res?.ok) {
+                setStatus(`批量完成：成功 ${res.succeeded || 0}，跳过 ${res.skipped || 0}，失败 ${res.failed || 0}`);
+            } else {
+                setStatus('批量执行未能启动，请确认页面已加载完成');
             }
         });
 

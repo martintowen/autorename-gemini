@@ -7,7 +7,6 @@
         SETTINGS: 'gemini_ext_settings_v2',
         PROCESSED_IDS: 'gemini_ext_processed_ids_v2',
         CHATS: 'gemini_ext_chats_v2',
-        ARCHIVED_IDS: 'gemini_ext_archived_ids_v2',
     };
 
     ns.MESSAGE_CHANNEL = 'GEMINI_EXT_BRIDGE_V2';
@@ -19,38 +18,71 @@
 
     ns.FORMAT_PRESETS = {
         bracket_hm: {
-            label: '[2026-11-28 23:26] 标题',
-            template: '[YYYY-MM-DD HH:mm] ',
+            label: '[2026-11-28 23:26]',
+            template: '[YYYY-MM-DD HH:mm]',
         },
         bracket_hms: {
-            label: '[2026-11-28 23:26:45] 标题',
-            template: '[YYYY-MM-DD HH:mm:ss] ',
+            label: '[2026-11-28 23:26:45]',
+            template: '[YYYY-MM-DD HH:mm:ss]',
+        },
+        bracket_date: {
+            label: '[2026-11-28]',
+            template: '[YYYY-MM-DD]',
+        },
+        plain_hm: {
+            label: '2026-11-28 23:26',
+            template: 'YYYY-MM-DD HH:mm',
         },
         pipe_hm: {
-            label: '2026-11-28 23:26 | 标题',
-            template: 'YYYY-MM-DD HH:mm | ',
+            label: '2026-11-28 23:26 |',
+            template: 'YYYY-MM-DD HH:mm |',
+        },
+        slash_hm: {
+            label: '[2026/11/28 23:26]',
+            template: '[YYYY/MM/DD HH:mm]',
         },
         short_bracket: {
-            label: '[11-28 23:26] 标题',
-            template: '[MM-DD HH:mm] ',
+            label: '[11-28 23:26]',
+            template: '[MM-DD HH:mm]',
+        },
+        cn_date_hm: {
+            label: '2026年11月28日 23:26',
+            template: 'YYYY年MM月DD日 HH:mm',
         },
         compact: {
-            label: '20261128_2326 标题',
-            template: 'YYYYMMDD_HHmm ',
+            label: '20261128_2326',
+            template: 'YYYYMMDD_HHmm',
         },
         custom: {
             label: '自定义模板',
-            template: '[YYYY/MM/DD HH:mm] ',
+            template: '[YYYY/MM/DD HH:mm]',
         },
     };
+
+    ns.TAG_STYLES = {
+        bracket: { label: '[标签]', open: '[', close: ']' },
+        corner: { label: '【标签】', open: '【', close: '】' },
+        hash: { label: '#标签', open: '#', close: '' },
+        paren: { label: '(标签)', open: '(', close: ')' },
+    };
+
+    ns.POSITION_OPTIONS = {
+        prefix: { label: '在系统命名前面（前缀）' },
+        suffix: { label: '在系统命名后面（后缀）' },
+    };
+
+    ns.DEFAULT_TAGS = ['归档', '学习', '工作', '重要'];
 
     ns.DEFAULT_SETTINGS = {
         enabled: true,
         formatKey: 'bracket_hm',
-        customTemplate: '[YYYY/MM/DD HH:mm] ',
+        customTemplate: '[YYYY/MM/DD HH:mm]',
+        position: 'prefix', // 'prefix' | 'suffix'
+        tagStyle: 'bracket', // 'bracket' | 'corner' | 'hash' | 'paren'
+        defaultTag: '', // 新对话或快捷补加时默认附带的标签，留空则仅加时间
+        tagList: [...ns.DEFAULT_TAGS],
         stabilizeDelayMs: 2500,
         showFloatingButton: true,
-        hideArchivedInSidebar: true,
         preferCapturedTime: true,
         debug: false,
     };
