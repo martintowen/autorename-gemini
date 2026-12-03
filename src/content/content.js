@@ -15,11 +15,15 @@
     const {
         escapeRegExp,
         formatTag,
+        formatTimestamp,
+        getActiveTemplate,
+        extractTagsFromTitle,
         hasTimestamp,
         stripTimestamp,
         stripTimestampAndTags,
         parseTitleMeta,
         buildFormattedTitle,
+        buildDisplayTitleFromRecord,
         parseTimestampFromTitle,
     } = ns.timestamp;
     const {
@@ -40,6 +44,8 @@
         rpcTemplate: null,
         pendingRpcRequests: new Map(),
         rpcSeq: 0,
+        consecutiveRpcFailures: 0,
+        optimisticTitles: new Map(), // chatId -> { title, expiresAt }
         isRenaming: false,
         batchState: {
             running: false,
@@ -51,6 +57,8 @@
         routeChangedAt: 0,
         wasOnNewChat: isNewChatPath(location.pathname),
         lastSidebarNavClick: { time: 0, chatId: null, isNewChatBtn: false },
+        lastMenuContextChatId: null,
+        lastPendingDelete: null, // { chatId, at }
         lastPromptSubmitTime: 0,
         syncTimer: null,
         syncFirstQueuedAt: 0,
@@ -230,7 +238,13 @@
                 return el;
             }
         }
-        return document.body;
+        return null;
+    }
+
+    function isSidebarExpanded(sidebar = getSidebarRoot()) {
+        if (!sidebar || !isElementVisible(sidebar)) return false;
+        const rect = sidebar.getBoundingClientRect();
+        return rect.width > 120 && rect.height > 200;
     }
 
     function extractCleanTitle(convEl) {
@@ -244,6 +258,40 @@
         const clone = convEl.cloneNode(true);
         clone.querySelectorAll(SELECTORS.titleNoise).forEach((n) => n.remove());
         return (clone.textContent || '').replace(/\s+/g, ' ').trim();
+    }
+
+    function extractCurrentPageHeaderTitle() {
+        const sidebar = getSidebarRoot();
+        const headerSelectors = [
+            'conversation-actions [data-test-id="conversation-title"]',
+            'top-bar-actions [data-test-id="conversation-title"]',
+            'header [data-test-id="conversation-title"]',
+            'main [data-test-id="conversation-title"]',
+            'conversation-actions .conversation-title',
+            'top-bar-actions .conversation-title',
+        ];
+        for (const sel of headerSelectors) {
+            const el = document.querySelector(sel);
+            if (el && (!sidebar || !sidebar.contains(el)) && isElementVisible(el)) {
+                const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+                if (txt && !PLACEHOLDER_TITLES.has(txt.toLowerCase())) {
+                    return txt;
+                }
+            }
+        }
+        const docTitle = String(document.title || '').trim();
+        const stripped = docTitle
+            .replace(/^(?:Google\s+)?Gemini\s*[-–—|:]\s*/i, '')
+            .replace(/\s*[-–—|:]\s*(?:Google\s+)?Gemini$/i, '')
+            .trim();
+        if (
+            stripped &&
+            !/^(?:Google\s+)?Gemini$/i.test(stripped) &&
+            !PLACEHOLDER_TITLES.has(stripped.toLowerCase())
+        ) {
+            return stripped;
+        }
+        return '';
     }
 
     function isConversationCandidate(el) {
@@ -271,14 +319,40 @@
         const jslogMatch = jslog.match(/c_([0-9a-fA-F]{8,32})/);
         if (jslogMatch) return canonicalChatId(jslogMatch[1]);
 
+        const ancestor = el.closest?.('[data-conversation-id], [jslog]');
+        if (ancestor && ancestor !== el) {
+            const nestedConvs = ancestor.querySelectorAll('[data-test-id="conversation"], a[href*="/app/"]');
+            if (nestedConvs.length <= 1) {
+                const ancId = ancestor.getAttribute('data-conversation-id');
+                if (ancId) return canonicalChatId(ancId);
+                const ancJslog = ancestor.getAttribute('jslog') || '';
+                const ancMatch = ancJslog.match(/c_([0-9a-fA-F]{8,32})/);
+                if (ancMatch) return canonicalChatId(ancMatch[1]);
+            }
+        }
+
         return null;
     }
 
     function getConversationListElements(sidebar = getSidebarRoot(), includeHidden = false) {
-        return Array.from(sidebar.querySelectorAll(SELECTORS.conversationList)).filter((el) => {
-            if (!includeHidden && !isElementVisible(el)) return false;
-            return isConversationCandidate(el);
-        });
+        if (!sidebar) return [];
+        const raw = Array.from(sidebar.querySelectorAll(SELECTORS.conversationList));
+        const seenIds = new Set();
+        const out = [];
+        for (const el of raw) {
+            if (!includeHidden && !isElementVisible(el)) continue;
+            // 排除包含多个子对话项的外层容器节点，避免多个对话抓成第一条的标题
+            const nestedPrimary = el.querySelectorAll('[data-test-id="conversation"], a[href*="/app/"]');
+            if (nestedPrimary.length > 1) continue;
+            if (!isConversationCandidate(el)) continue;
+            const id = getElementChatId(el);
+            if (id) {
+                if (seenIds.has(id)) continue;
+                seenIds.add(id);
+            }
+            out.push(el);
+        }
+        return out;
     }
 
     function getRowAncestors(convEl) {
@@ -297,6 +371,7 @@
     }
 
     function findSidebarScrollContainer(sidebar) {
+        if (!sidebar) return null;
         const candidates = [
             sidebar.querySelector('[class*="overflow"], [class*="scroll"], mat-nav-list, .conversations-container'),
             ...Array.from(sidebar.querySelectorAll('div, nav, ul')),
@@ -314,7 +389,7 @@
     }
 
     // =========================================================================
-    // 4. 抓包 + DOM 对话同步（修复时间戳抓取 + 无刷新完整提取正文）
+    // 4. 抓包 + DOM 对话同步（修复时间戳抓取 + Markdown 还原 + 删除同步）
     // =========================================================================
 
     function cacheCapturedMeta(records) {
@@ -341,11 +416,201 @@
 
     function readCleanElementText(el) {
         if (!el) return '';
-        const inner = (el.innerText || '').trim();
-        if (inner) return inner;
         const clone = el.cloneNode(true);
         clone.querySelectorAll('button, mat-icon, .mat-icon, svg, [aria-hidden="true"]').forEach((n) => n.remove());
-        return (clone.textContent || '').replace(/\n{3,}/g, '\n\n').trim();
+        const text = (clone.innerText || clone.textContent || '').replace(/\n{3,}/g, '\n\n').trim();
+        if (text) return text;
+        return (el.innerText || el.textContent || '').trim();
+    }
+
+    const MD_SKIP_SELECTOR =
+        'button, mat-icon, .mat-icon, .google-symbols, .material-symbols-outlined, svg, [aria-hidden="true"], .code-block-decoration, .buttons, .table-footer';
+
+    function shouldSkipMarkdownNode(el) {
+        if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+        if (el.matches(MD_SKIP_SELECTOR)) return true;
+        // 跳过 KaTeX 辅助读屏节点，保留 annotation 或 data-math
+        if (el.classList?.contains('katex-html')) return true;
+        return false;
+    }
+
+    function extractCodeBlockMarkdown(el) {
+        const langEl = el.querySelector('.code-block-decoration span, .code-block-decoration, [class*="language-"]');
+        let lang = '';
+        if (langEl) {
+            const cls = String(langEl.className || '');
+            const clsMatch = cls.match(/language-([a-zA-Z0-9_+-]+)/);
+            if (clsMatch) {
+                lang = clsMatch[1];
+            } else if (langEl.closest('.code-block-decoration')) {
+                const rawLang = (langEl.textContent || '').trim().split(/\s+/)[0] || '';
+                if (/^[a-zA-Z0-9_+#.-]{1,20}$/.test(rawLang) && !/^(copy|复制|code)$/i.test(rawLang)) {
+                    lang = rawLang.toLowerCase();
+                }
+            }
+        }
+        const codeEl = el.querySelector('pre code, pre, code') || el;
+        const rawCode = (codeEl.textContent || '').replace(/\r\n/g, '\n').replace(/\n+$/, '');
+        const fence = rawCode.includes('```') ? '````' : '```';
+        return `\n\n${fence}${lang}\n${rawCode}\n${fence}\n\n`;
+    }
+
+    function extractTableMarkdown(tableEl) {
+        const rows = Array.from(tableEl.querySelectorAll('tr'));
+        if (rows.length === 0) return '';
+        const matrix = rows.map((tr) =>
+            Array.from(tr.querySelectorAll('th, td')).map((cell) =>
+                serializeChildrenToMarkdown(cell, 0).replace(/\n+/g, ' ').replace(/\|/g, '\\|').trim()
+            )
+        );
+        const colCount = Math.max(...matrix.map((r) => r.length), 1);
+        const normalizeRow = (r) => {
+            const padded = [...r];
+            while (padded.length < colCount) padded.push('');
+            return `| ${padded.join(' | ')} |`;
+        };
+        const header = normalizeRow(matrix[0]);
+        const divider = `| ${Array(colCount).fill('---').join(' | ')} |`;
+        const body = matrix.slice(1).map(normalizeRow);
+        return `\n\n${[header, divider, ...body].join('\n')}\n\n`;
+    }
+
+    function serializeNodeToMarkdown(node, listDepth = 0) {
+        if (!node) return '';
+        if (node.nodeType === Node.TEXT_NODE) {
+            return node.nodeValue || '';
+        }
+        if (node.nodeType !== Node.ELEMENT_NODE) return '';
+
+        const el = node;
+        if (shouldSkipMarkdownNode(el)) return '';
+
+        const tag = el.tagName.toLowerCase();
+
+        // MathJax / KaTeX / data-math
+        const dataMath = el.getAttribute('data-math');
+        if (dataMath) {
+            const isBlock = el.classList.contains('math-block') || tag === 'div';
+            return isBlock ? `\n\n$$\n${dataMath.trim()}\n$$\n\n` : `$${dataMath.trim()}$`;
+        }
+        if (tag === 'annotation' && el.getAttribute('encoding') === 'application/x-tex') {
+            return (el.textContent || '').trim();
+        }
+        if (el.classList.contains('katex-display')) {
+            const tex = el.querySelector('annotation[encoding="application/x-tex"]')?.textContent?.trim();
+            if (tex) return `\n\n$$\n${tex}\n$$\n\n`;
+        }
+        if (el.classList.contains('katex')) {
+            const tex = el.querySelector('annotation[encoding="application/x-tex"]')?.textContent?.trim();
+            if (tex) return `$${tex}$`;
+        }
+
+        if (tag === 'code-block' || tag === 'pre') {
+            return extractCodeBlockMarkdown(el);
+        }
+
+        if (tag === 'br') return '\n';
+        if (tag === 'hr') return '\n\n---\n\n';
+
+        if (/^h[1-6]$/.test(tag)) {
+            const level = Number(tag[1]);
+            const content = serializeChildrenToMarkdown(el, listDepth).replace(/\s*\n+\s*/g, ' ').trim();
+            return content ? `\n\n${'#'.repeat(level)} ${content}\n\n` : '';
+        }
+
+        if (tag === 'strong' || tag === 'b') {
+            const inner = serializeChildrenToMarkdown(el, listDepth).trim();
+            return inner ? `**${inner}**` : '';
+        }
+
+        if (tag === 'em' || tag === 'i') {
+            const inner = serializeChildrenToMarkdown(el, listDepth).trim();
+            return inner ? `*${inner}*` : '';
+        }
+
+        if (tag === 'del' || tag === 's') {
+            const inner = serializeChildrenToMarkdown(el, listDepth).trim();
+            return inner ? `~~${inner}~~` : '';
+        }
+
+        if (tag === 'code') {
+            const raw = el.textContent || '';
+            if (!raw) return '';
+            return raw.includes('`') ? `\`\` ${raw} \`\`` : `\`${raw}\``;
+        }
+
+        if (tag === 'a') {
+            const href = el.getAttribute('href') || '';
+            const label = serializeChildrenToMarkdown(el, listDepth).replace(/\s+/g, ' ').trim();
+            if (!label) return '';
+            if (href && /^(https?:\/\/|mailto:)/i.test(href)) {
+                return `[${label}](${href})`;
+            }
+            return label;
+        }
+
+        if (tag === 'blockquote') {
+            const inner = serializeChildrenToMarkdown(el, listDepth).trim();
+            if (!inner) return '';
+            const quoted = inner
+                .split('\n')
+                .map((l) => `> ${l}`)
+                .join('\n');
+            return `\n\n${quoted}\n\n`;
+        }
+
+        if (tag === 'ul' || tag === 'ol') {
+            const indent = '  '.repeat(listDepth);
+            const items = Array.from(el.children).filter((c) => c.tagName?.toLowerCase() === 'li');
+            const startAttr = Number(el.getAttribute('start')) || 1;
+            const lines = [];
+            items.forEach((li, idx) => {
+                const bullet = tag === 'ol' ? `${startAttr + idx}. ` : '- ';
+                const text = serializeChildrenToMarkdown(li, listDepth + 1)
+                    .replace(/^\n+|\n+$/g, '')
+                    .replace(/\n{2,}/g, `\n${indent}  `);
+                if (text) {
+                    lines.push(`${indent}${bullet}${text}`);
+                }
+            });
+            const joined = lines.join('\n');
+            return listDepth === 0 ? `\n\n${joined}\n\n` : `\n${joined}`;
+        }
+
+        if (tag === 'li') {
+            return serializeChildrenToMarkdown(el, listDepth);
+        }
+
+        if (tag === 'table') {
+            return extractTableMarkdown(el);
+        }
+
+        const inner = serializeChildrenToMarkdown(el, listDepth);
+        if (tag === 'p' || tag === 'div' || tag === 'section' || tag === 'article') {
+            const trimmed = inner.trim();
+            if (!trimmed) return '';
+            // 若内部已经由块级子元素分隔，不额外加过多空行
+            return `\n\n${trimmed}\n\n`;
+        }
+
+        return inner;
+    }
+
+    function serializeChildrenToMarkdown(parent, listDepth = 0) {
+        let out = '';
+        for (const child of parent.childNodes) {
+            out += serializeNodeToMarkdown(child, listDepth);
+        }
+        return out;
+    }
+
+    function domToMarkdown(el) {
+        if (!el) return '';
+        const raw = serializeNodeToMarkdown(el, 0)
+            .replace(/[ \t]+\n/g, '\n')
+            .replace(/\n{3,}/g, '\n\n')
+            .trim();
+        return raw || readCleanElementText(el);
     }
 
     function extractCurrentChatMessagesFromDom() {
@@ -376,7 +641,7 @@
                 const thoughtEl = node.querySelector(
                     '.thoughts-content, [data-test-id="thought-process"], model-thoughts, [class*="thought-content"]'
                 );
-                const thinking = thoughtEl ? readCleanElementText(thoughtEl) : '';
+                const thinking = thoughtEl ? domToMarkdown(thoughtEl) : '';
 
                 // 排除思考区内部元素，避免把思维链误当作正文
                 const candidateEls = Array.from(
@@ -393,7 +658,7 @@
 
                 let content = '';
                 if (candidateEls.length > 0) {
-                    content = candidateEls.map(readCleanElementText).filter(Boolean).join('\n\n');
+                    content = candidateEls.map(domToMarkdown).filter(Boolean).join('\n\n');
                 } else {
                     const clone = node.cloneNode(true);
                     clone
@@ -401,7 +666,7 @@
                             '.thoughts-content, [data-test-id="thought-process"], model-thoughts, [class*="thought-content"], button, mat-icon, svg'
                         )
                         .forEach((n) => n.remove());
-                    content = (clone.textContent || '').trim();
+                    content = domToMarkdown(clone);
                 }
 
                 if (thinking && content.startsWith(thinking)) {
@@ -434,30 +699,175 @@
         return false;
     }
 
-    async function syncVisibleChatsToStorage({ forceMessages = false } = {}) {
-        const recordsById = new Map();
+    function isSidebarLoading(sidebar) {
+        if (!sidebar) return true;
+        const spinners = sidebar.querySelectorAll('[role="progressbar"], mat-spinner, .loading-spinner, [aria-busy="true"]');
+        for (const s of spinners) {
+            if (isElementVisible(s)) return true;
+        }
+        return false;
+    }
+
+    async function collectAllSidebarEntriesForReconcile() {
         const sidebar = getSidebarRoot();
-        const items = getConversationListElements(sidebar, true);
+        if (!sidebar) return { entries: [], verified: false };
 
-        for (const el of items) {
-            const id = getElementChatId(el);
-            if (!id) continue;
-            const title = extractCleanTitle(el);
-            if (!title || PLACEHOLDER_TITLES.has(title.toLowerCase())) continue;
+        let didExpand = false;
+        if (!isSidebarExpanded(sidebar)) {
+            didExpand = await ensureSidebarExpanded();
+            await sleep(250);
+        }
 
-            const captured = state.capturedMeta.get(id);
-            const titleParsedTs = parseTimestampFromTitle(title);
-            const createdAt = captured?.createdAt || titleParsedTs || null;
-            const updatedAt = captured?.updatedAt || titleParsedTs || null;
+        const activeSidebar = getSidebarRoot();
+        if (!activeSidebar || !isSidebarExpanded(activeSidebar)) {
+            return { entries: [], verified: false };
+        }
 
-            recordsById.set(id, {
-                id,
-                title,
-                url: `${location.origin}/app/${id}`,
-                createdAt,
-                updatedAt,
-                timestampSource: captured?.createdAt ? captured.timestampSource : titleParsedTs ? 'title' : 'observed',
-            });
+        const collected = new Map(); // id -> { id, title, order }
+        let orderSeq = 0;
+
+        const collectVisible = () => {
+            const items = getConversationListElements(activeSidebar, true);
+            for (const el of items) {
+                const id = getElementChatId(el);
+                if (!id) continue;
+                let title = extractCleanTitle(el);
+                const opt = state.optimisticTitles.get(id);
+                if (opt && Date.now() < opt.expiresAt && title !== opt.title) {
+                    title = opt.title;
+                }
+                if (!collected.has(id)) {
+                    collected.set(id, { id, title, order: orderSeq++ });
+                } else if (title && !PLACEHOLDER_TITLES.has(title.toLowerCase())) {
+                    collected.get(id).title = title;
+                }
+            }
+        };
+
+        const scroller = findSidebarScrollContainer(activeSidebar);
+        if (!scroller) {
+            collectVisible();
+        } else {
+            const origTop = scroller.scrollTop;
+            scroller.scrollTop = 0;
+            await sleep(120);
+            collectVisible();
+
+            let stagnantAtBottom = 0;
+            for (let step = 0; step < 45; step++) {
+                const prevHeight = scroller.scrollHeight;
+                const prevTop = scroller.scrollTop;
+                const stepSize = Math.max(240, Math.floor(scroller.clientHeight * 0.8));
+                scroller.scrollTop = Math.min(scroller.scrollHeight, scroller.scrollTop + stepSize);
+                await sleep(180);
+                collectVisible();
+
+                const atBottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 4;
+                if (atBottom) {
+                    // 等待懒加载分页可能触发的 scrollHeight 增长
+                    await sleep(260);
+                    collectVisible();
+                    if (scroller.scrollHeight <= prevHeight + 4) {
+                        stagnantAtBottom++;
+                        if (stagnantAtBottom >= 2) break;
+                    } else {
+                        stagnantAtBottom = 0;
+                    }
+                } else if (scroller.scrollTop === prevTop) {
+                    break;
+                }
+            }
+            scroller.scrollTop = origTop;
+        }
+
+        if (didExpand) {
+            for (const sel of SELECTORS.sidebarToggle) {
+                const btn = document.querySelector(sel);
+                if (btn && isElementVisible(btn)) {
+                    btn.click();
+                    break;
+                }
+            }
+        }
+
+        const sidebarText = activeSidebar.textContent || '';
+        const hasSidebarChrome =
+            collected.size > 0 || sidebarText.includes('发起新对话') || /new chat/i.test(sidebarText);
+        return {
+            entries: Array.from(collected.values()),
+            verified: hasSidebarChrome && !isSidebarLoading(activeSidebar),
+        };
+    }
+
+    async function syncVisibleChatsToStorage({ forceMessages = false, fullReconcile = false } = {}) {
+        const recordsById = new Map();
+        const liveIds = [];
+        let canPruneMissing = false;
+
+        if (fullReconcile) {
+            const { entries, verified } = await collectAllSidebarEntriesForReconcile();
+            for (const entry of entries) {
+                liveIds.push(entry.id);
+                if (!entry.title || PLACEHOLDER_TITLES.has(entry.title.toLowerCase())) continue;
+                const captured = state.capturedMeta.get(entry.id);
+                const titleParsedTs = parseTimestampFromTitle(entry.title);
+                const createdAt = captured?.createdAt || titleParsedTs || null;
+                const updatedAt = captured?.updatedAt || titleParsedTs || null;
+                recordsById.set(entry.id, {
+                    id: entry.id,
+                    title: entry.title,
+                    titleSource: 'dom',
+                    sidebarOrder: entry.order,
+                    url: `${location.origin}/app/${entry.id}`,
+                    createdAt,
+                    updatedAt,
+                    timestampSource: captured?.createdAt ? captured.timestampSource : titleParsedTs ? 'title' : 'observed',
+                });
+            }
+            canPruneMissing = verified;
+        } else {
+            const sidebar = getSidebarRoot();
+            const items = getConversationListElements(sidebar, true);
+            let orderSeq = 0;
+
+            for (const el of items) {
+                const id = getElementChatId(el);
+                if (!id) continue;
+                liveIds.push(id);
+                let title = extractCleanTitle(el);
+                const opt = state.optimisticTitles.get(id);
+                if (opt && Date.now() < opt.expiresAt && title !== opt.title) {
+                    title = opt.title;
+                    updateSidebarTitleDom(el, opt.title);
+                } else if (opt && Date.now() >= opt.expiresAt) {
+                    state.optimisticTitles.delete(id);
+                }
+                if (!title || PLACEHOLDER_TITLES.has(title.toLowerCase())) continue;
+
+                const captured = state.capturedMeta.get(id);
+                const titleParsedTs = parseTimestampFromTitle(title);
+                const createdAt = captured?.createdAt || titleParsedTs || null;
+                const updatedAt = captured?.updatedAt || titleParsedTs || null;
+
+                recordsById.set(id, {
+                    id,
+                    title,
+                    titleSource: 'dom',
+                    sidebarOrder: orderSeq++,
+                    url: `${location.origin}/app/${id}`,
+                    createdAt,
+                    updatedAt,
+                    timestampSource: captured?.createdAt ? captured.timestampSource : titleParsedTs ? 'title' : 'observed',
+                });
+            }
+
+            // 当侧边栏已展开且没有滚动溢出时，当前 DOM 即包含全部对话，可安全清理在 Gemini 已删除的记录
+            if (sidebar && isSidebarExpanded(sidebar) && !isSidebarLoading(sidebar) && items.length > 0) {
+                const scroller = findSidebarScrollContainer(sidebar);
+                if (!scroller || scroller.scrollHeight <= scroller.clientHeight + 20) {
+                    canPruneMissing = true;
+                }
+            }
         }
 
         // 同步当前正在浏览的对话正文与标题（防 SPA 刚切换时的瞬态错位）
@@ -466,9 +876,11 @@
         if (currentId && routeSettled && !isMainChatLoading()) {
             const messages = extractCurrentChatMessagesFromDom();
             const captured = state.capturedMeta.get(currentId);
+            const pageHeaderTitle = extractCurrentPageHeaderTitle();
             const existing = recordsById.get(currentId) || {
                 id: currentId,
-                title: captured?.title || '',
+                title: pageHeaderTitle || captured?.title || '',
+                titleSource: pageHeaderTitle ? 'page_header' : captured?.title ? 'api' : 'fallback',
                 url: `${location.origin}${location.pathname}`,
                 createdAt: captured?.createdAt || null,
                 updatedAt: captured?.updatedAt || null,
@@ -478,10 +890,14 @@
                 existing.messages = messages;
                 existing.messageCount = messages.length;
                 if (forceMessages) existing.forceMessages = true;
+                if (Date.now() - state.lastPromptSubmitTime < 30000) {
+                    existing.activityUpdatedAt = Date.now();
+                }
                 if (!existing.title) {
                     const firstUser = messages.find((m) => m.role === 'user');
                     if (firstUser) {
                         existing.title = firstUser.content.slice(0, 48);
+                        existing.titleSource = 'fallback';
                     }
                 }
             }
@@ -489,7 +905,14 @@
         }
 
         const records = Array.from(recordsById.values());
-        if (records.length > 0) {
+        if (canPruneMissing) {
+            await sendRuntimeMessage({
+                type: 'RECONCILE_CHATS',
+                records,
+                liveIds,
+                pruneMissing: true,
+            });
+        } else if (records.length > 0) {
             await sendRuntimeMessage({ type: 'UPSERT_CHATS', records });
         }
     }
@@ -614,6 +1037,7 @@
     // =========================================================================
 
     function findConversationByChatId(sidebar, chatId) {
+        if (!sidebar || !chatId) return null;
         const canonical = canonicalChatId(chatId);
         const idPattern = new RegExp(`(?:^|/)(?:c_)?${escapeRegExp(canonical)}(?:$|[/?#])`);
         for (const link of sidebar.querySelectorAll('a[href]')) {
@@ -622,6 +1046,8 @@
             }
         }
         for (const el of sidebar.querySelectorAll(SELECTORS.conversationAttr)) {
+            const nestedPrimary = el.querySelectorAll('[data-test-id="conversation"], a[href*="/app/"]');
+            if (nestedPrimary.length > 1) continue;
             const convId = canonicalChatId(el.getAttribute('data-conversation-id') || '');
             const jslog = el.getAttribute('jslog') || '';
             if (convId === canonical || jslog.includes(canonical)) {
@@ -631,8 +1057,9 @@
         return null;
     }
 
-    async function findConversationWithScroll(chatId, maxScrollSteps = 8) {
+    async function findConversationWithScroll(chatId, maxScrollSteps = 32) {
         const sidebar = getSidebarRoot();
+        if (!sidebar) return null;
         let el = findConversationByChatId(sidebar, chatId);
         if (el) return el;
 
@@ -640,12 +1067,29 @@
         if (!scroller) return null;
 
         const origTop = scroller.scrollTop;
+        scroller.scrollTop = 0;
+        await sleep(120);
+        el = findConversationByChatId(sidebar, chatId);
+        if (el) return el;
+
+        let stagnantAtBottom = 0;
         for (let step = 0; step < maxScrollSteps; step++) {
+            const prevHeight = scroller.scrollHeight;
             scroller.scrollTop += Math.max(260, Math.floor(scroller.clientHeight * 0.8));
-            await sleep(260);
+            await sleep(220);
             el = findConversationByChatId(sidebar, chatId);
             if (el) return el;
-            if (scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 4) break;
+            if (scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 4) {
+                await sleep(240);
+                el = findConversationByChatId(sidebar, chatId);
+                if (el) return el;
+                if (scroller.scrollHeight <= prevHeight + 4) {
+                    stagnantAtBottom++;
+                    if (stagnantAtBottom >= 2) break;
+                } else {
+                    stagnantAtBottom = 0;
+                }
+            }
         }
         scroller.scrollTop = origTop;
         return null;
@@ -653,6 +1097,7 @@
 
     function findConversationElement(chatId, { allowFirstFallback = false, ignoreEl = null } = {}) {
         const sidebar = getSidebarRoot();
+        if (!sidebar) return null;
         if (chatId) {
             const exact = findConversationByChatId(sidebar, chatId);
             if (exact) return exact;
@@ -857,6 +1302,32 @@
         }
     }
 
+    let isReconcilingDom = false;
+    function reconcileOptimisticSidebarTitles() {
+        if (isReconcilingDom || state.optimisticTitles.size === 0) return;
+        isReconcilingDom = true;
+        try {
+            const now = Date.now();
+            const sidebar = getSidebarRoot();
+            for (const [id, entry] of state.optimisticTitles.entries()) {
+                if (!entry || now >= entry.expiresAt) {
+                    state.optimisticTitles.delete(id);
+                    continue;
+                }
+                const el = findConversationByChatId(sidebar, id);
+                if (el) {
+                    const normalizedExpected = entry.title.replace(/\s+/g, ' ').trim();
+                    const current = extractCleanTitle(el);
+                    if (current && current !== normalizedExpected) {
+                        updateSidebarTitleDom(el, entry.title);
+                    }
+                }
+            }
+        } finally {
+            isReconcilingDom = false;
+        }
+    }
+
     function buildSidebarElementsMap() {
         const map = new Map();
         const items = getConversationListElements(getSidebarRoot(), true);
@@ -869,7 +1340,7 @@
         return map;
     }
 
-    async function collectMissingSidebarElements(sidebarMap, targetIds, maxScrollSteps = 12) {
+    async function collectMissingSidebarElements(sidebarMap, targetIds, maxScrollSteps = 35) {
         const missing = new Set(targetIds.filter((id) => !sidebarMap.has(id)));
         if (missing.size === 0) return sidebarMap;
 
@@ -878,17 +1349,44 @@
         if (!scroller) return sidebarMap;
 
         const origTop = scroller.scrollTop;
+        scroller.scrollTop = 0;
+        await sleep(100);
+        for (const el of getConversationListElements(sidebar, true)) {
+            const id = getElementChatId(el);
+            if (id && (!sidebarMap.has(id) || !sidebarMap.get(id)?.isConnected)) {
+                sidebarMap.set(id, el);
+                missing.delete(id);
+            }
+        }
+
+        let stagnantAtBottom = 0;
         for (let step = 0; step < maxScrollSteps && missing.size > 0; step++) {
+            const prevHeight = scroller.scrollHeight;
             scroller.scrollTop += Math.max(260, Math.floor(scroller.clientHeight * 0.85));
-            await sleep(160);
+            await sleep(180);
             for (const el of getConversationListElements(sidebar, true)) {
                 const id = getElementChatId(el);
-                if (id && !sidebarMap.has(id)) {
+                if (id && (!sidebarMap.has(id) || !sidebarMap.get(id)?.isConnected)) {
                     sidebarMap.set(id, el);
                     missing.delete(id);
                 }
             }
-            if (scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 4) break;
+            if (scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 4) {
+                await sleep(240);
+                for (const el of getConversationListElements(sidebar, true)) {
+                    const id = getElementChatId(el);
+                    if (id && (!sidebarMap.has(id) || !sidebarMap.get(id)?.isConnected)) {
+                        sidebarMap.set(id, el);
+                        missing.delete(id);
+                    }
+                }
+                if (scroller.scrollHeight <= prevHeight + 4) {
+                    stagnantAtBottom++;
+                    if (stagnantAtBottom >= 2) break;
+                } else {
+                    stagnantAtBottom = 0;
+                }
+            }
         }
         if (missing.size > 0) {
             scroller.scrollTop = origTop;
@@ -959,6 +1457,13 @@
         return { ok: true };
     }
 
+    function pickConnectedEl(...candidates) {
+        for (const el of candidates) {
+            if (el && el.isConnected) return el;
+        }
+        return null;
+    }
+
     async function executeRenameForChat(
         chatId,
         convEl,
@@ -968,18 +1473,34 @@
         const canonical = canonicalChatId(chatId);
 
         if (!forceUi && state.rpcTemplate?.rpcId) {
-            const rpcRes = await execRpcRenameOnPage(canonical, newTitle);
+            let rpcRes = await execRpcRenameOnPage(canonical, newTitle);
+            if (!rpcRes.ok && rpcRes.reason !== 'bad_template' && rpcRes.reason !== 'no_auth_token') {
+                await sleep(rpcRes.reason === 'rate_limited' ? 650 : 180);
+                rpcRes = await execRpcRenameOnPage(canonical, newTitle);
+            }
             if (rpcRes.ok) {
-                if (convEl) updateSidebarTitleDom(convEl, newTitle);
+                state.consecutiveRpcFailures = 0;
+                state.optimisticTitles.set(canonical, { title: newTitle, expiresAt: Date.now() + 90000 });
+                const el = pickConnectedEl(
+                    convEl,
+                    sidebarMap?.get(canonical),
+                    findConversationByChatId(getSidebarRoot(), canonical)
+                );
+                if (el) updateSidebarTitleDom(el, newTitle);
                 return { ok: true, method: 'rpc' };
             }
-            if (
-                rpcRes.reason === 'rpc_error' ||
-                rpcRes.reason === 'bad_template' ||
-                rpcRes.reason === 'unexpected_response'
-            ) {
+
+            warn('RPC 重命名失败:', canonical, rpcRes.reason, rpcRes.status || '');
+            if (rpcRes.reason === 'bad_template') {
                 state.rpcTemplate = null;
                 saveRpcTemplate(null);
+            } else if (rpcRes.reason === 'rpc_error' || rpcRes.reason === 'unexpected_response') {
+                state.consecutiveRpcFailures++;
+                if (state.consecutiveRpcFailures >= 2) {
+                    state.consecutiveRpcFailures = 0;
+                    state.rpcTemplate = null;
+                    saveRpcTemplate(null);
+                }
             }
             if (!rpcRes.shouldFallback) {
                 return { ok: false, reason: rpcRes.reason, message: '重命名请求被限流，请稍后再试。' };
@@ -992,7 +1513,11 @@
         }
 
         await ensureSidebarExpanded();
-        let targetEl = convEl || sidebarMap?.get(canonical) || findConversationElement(canonical, { allowFirstFallback: false });
+        let targetEl = pickConnectedEl(
+            convEl,
+            sidebarMap?.get(canonical),
+            findConversationElement(canonical, { allowFirstFallback: false })
+        );
         if (!targetEl && allowScrollSearch) {
             targetEl = await findConversationWithScroll(canonical);
         }
@@ -1004,13 +1529,17 @@
             };
         }
 
+        const hadTemplateBeforeUi = Boolean(state.rpcTemplate?.rpcId);
         postPageBridge('SET_RENAME_HINT', { chatId: canonical, newTitle });
-        try {
-            const uiRes = await performUiRename(targetEl, newTitle);
-            return uiRes.ok ? { ...uiRes, method: 'ui' } : uiRes;
-        } finally {
-            postPageBridge('CLEAR_RENAME_HINT');
+        const uiRes = await performUiRename(targetEl, newTitle);
+        if (uiRes.ok) {
+            state.optimisticTitles.set(canonical, { title: newTitle, expiresAt: Date.now() + 90000 });
+            if (!hadTemplateBeforeUi && !state.rpcTemplate?.rpcId) {
+                // 等待异步 postMessage 将 LEARNED_RENAME_RPC 送达后再继续后续批量条
+                await waitForCondition(() => Boolean(state.rpcTemplate?.rpcId), 350, 15);
+            }
         }
+        return uiRes.ok ? { ...uiRes, method: 'ui' } : uiRes;
     }
 
     function resolveTargetChatContext(
@@ -1018,7 +1547,10 @@
         { allowFirstFallback = false, allowScrollSearch = false, sidebarMap = null, chatsMap = null } = {}
     ) {
         const canonical = canonicalChatId(chatId);
-        let convEl = sidebarMap?.get(canonical) || findConversationElement(canonical, { allowFirstFallback });
+        let convEl = pickConnectedEl(
+            sidebarMap?.get(canonical),
+            findConversationElement(canonical, { allowFirstFallback })
+        );
         let title = convEl ? extractCleanTitle(convEl) : '';
         if (!title && chatsMap?.[canonical]?.title) {
             title = chatsMap[canonical].title;
@@ -1048,6 +1580,9 @@
             } else if (unmarkProcessed) {
                 batchContext.pendingUnprocessed.add(id);
                 batchContext.pendingProcessed.delete(id);
+            }
+            if (batchContext.pendingUpserts.size >= 5) {
+                await flushBatchContext(batchContext);
             }
             return;
         }
@@ -1094,8 +1629,10 @@
                 sidebarMap,
                 chatsMap,
             });
+            const stored = chatsMap[canonical];
+            const isLocalOnlyMode = state.settings.tagSyncMode === 'local_only';
 
-            if (!convEl && !originalTitle && allowUi) {
+            if (!convEl && !originalTitle && allowUi && !isLocalOnlyMode) {
                 await ensureSidebarExpanded();
                 convEl = findConversationElement(canonical, { allowFirstFallback });
                 if (!convEl && allowScrollSearch) {
@@ -1116,7 +1653,7 @@
                 return { ok: false, reason: 'placeholder_title' };
             }
 
-            const alreadyHasTs = hasTimestamp(originalTitle, state.settings);
+            const alreadyHasTs = hasTimestamp(originalTitle, state.settings) || Boolean(stored?.localTimestamp);
             if (alreadyHasTs && !forceReapply) {
                 state.processedIds.add(canonical);
                 if (batchContext) {
@@ -1124,22 +1661,52 @@
                 } else {
                     await markChatProcessed(canonical);
                 }
-                if (manual) showToast(`当前标题已包含时间戳：${originalTitle}`, 'info');
+                if (manual) showToast(`当前已包含时间戳：${originalTitle}`, 'info');
                 return { ok: true, skipped: true };
             }
 
             const { ts, source } = await resolveTimestampForChat(canonical, chatsMap);
-            const isLocalTagMode = state.settings.tagSyncMode === 'local_only';
             const cleanExplicitTag = tag !== undefined ? String(tag || '').trim() : undefined;
+
+            // 仅扩展内本地模式：毫秒级写入 localTimestamp 和 localTags，不改 Gemini 原生标题
+            if (isLocalOnlyMode) {
+                const pos = position || state.settings.position || 'prefix';
+                let formattedTime = formatTimestamp(ts, getActiveTemplate(state.settings)).trim();
+                if (pos === 'suffix' && formattedTime.endsWith('|')) {
+                    formattedTime = formattedTime.replace(/\s*\|$/, '').trim();
+                }
+                const desiredTag =
+                    cleanExplicitTag !== undefined ? cleanExplicitTag : String(state.settings.defaultTag || '').trim();
+                const prevLocalTags = Array.isArray(stored?.localTags) ? stored.localTags : [];
+                const nextLocalTags =
+                    cleanExplicitTag !== undefined
+                        ? cleanExplicitTag
+                            ? [cleanExplicitTag]
+                            : []
+                        : desiredTag && prevLocalTags.length === 0
+                          ? [desiredTag]
+                          : prevLocalTags;
+
+                const record = {
+                    id: canonical,
+                    title: originalTitle,
+                    localTimestamp: { ms: ts, text: formattedTime, position: pos },
+                    localTags: nextLocalTags,
+                };
+                await persistRenameOutcome(record, { markProcessed: true }, batchContext);
+                const displayTitle = buildDisplayTitleFromRecord({ ...stored, ...record }, state.settings);
+                if (manual) showToast(`已在扩展内添加（${source}）：${displayTitle}`, 'success', 3600);
+                return { ok: true, newTitle: displayTitle, method: 'local' };
+            }
 
             const newTitle = buildFormattedTitle({
                 rawTitle: originalTitle,
                 timestampMs: ts,
                 settings: state.settings,
-                tag: isLocalTagMode ? '' : cleanExplicitTag,
+                tag: cleanExplicitTag,
                 position,
                 includeTimestamp: true,
-                preserveExistingTags: isLocalTagMode ? true : cleanExplicitTag === undefined,
+                preserveExistingTags: cleanExplicitTag === undefined,
             });
 
             if (newTitle === originalTitle) {
@@ -1156,18 +1723,22 @@
                 return res;
             }
 
+            const usedTag =
+                cleanExplicitTag !== undefined
+                    ? cleanExplicitTag
+                    : String(state.settings.defaultTag || '').trim();
+            const nextAppliedTags = Array.from(
+                new Set([...(Array.isArray(stored?.appliedTags) ? stored.appliedTags : []), ...(usedTag ? [usedTag] : [])])
+            );
+
             const record = {
                 id: canonical,
                 title: newTitle,
+                titleSource: 'rename',
                 lastRename: { before: originalTitle, after: newTitle, at: Date.now() },
+                appliedTags: nextAppliedTags.length > 0 ? nextAppliedTags : stored?.appliedTags,
             };
-            if (isLocalTagMode) {
-                const desiredLocalTag =
-                    cleanExplicitTag !== undefined ? cleanExplicitTag : String(state.settings.defaultTag || '').trim();
-                if (desiredLocalTag && chatsMap[canonical]?.localTags === undefined) {
-                    record.localTags = [desiredLocalTag];
-                }
-            } else if (cleanExplicitTag !== undefined) {
+            if (cleanExplicitTag !== undefined) {
                 record.localTags = null;
             }
 
@@ -1187,7 +1758,7 @@
         chatId,
         {
             manual = false,
-            alsoRemoveTags = false,
+            alsoRemoveTags = true,
             allowScrollSearch = false,
             batchContext = null,
             sidebarMap = null,
@@ -1213,6 +1784,10 @@
                 sidebarMap,
                 chatsMap,
             });
+            const stored = chatsMap[canonical];
+            const extraTags = Array.isArray(stored?.appliedTags) ? stored.appliedTags : [];
+            const hasLocalTs = Boolean(stored?.localTimestamp);
+            const hasLocalTags = Array.isArray(stored?.localTags) && stored.localTags.length > 0;
 
             if (!convEl && !currentTitle && allowUi) {
                 await ensureSidebarExpanded();
@@ -1225,24 +1800,26 @@
                 }
             }
 
-            if (!convEl && !currentTitle) {
+            if (!convEl && !currentTitle && !hasLocalTs && !hasLocalTags) {
                 if (manual) showToast('未在左侧边栏找到对应对话。', 'error');
                 return { ok: false, reason: 'not_found' };
             }
-            if (!currentTitle) return { ok: false, reason: 'empty_title' };
+            if (!currentTitle && !hasLocalTs && !hasLocalTags) return { ok: false, reason: 'empty_title' };
 
-            const stored = chatsMap[canonical];
-            let nextTitle = alsoRemoveTags
-                ? stripTimestampAndTags(currentTitle, state.settings)
-                : stripTimestamp(currentTitle, state.settings);
+            let nextTitle = currentTitle
+                ? alsoRemoveTags
+                    ? stripTimestampAndTags(currentTitle, state.settings, extraTags)
+                    : stripTimestamp(currentTitle, state.settings, extraTags)
+                : '';
 
             // 若精确撤回刚添加的命名且未改动过标题，则恢复 lastRename.before
             if (
+                currentTitle &&
                 stored?.lastRename?.after === currentTitle &&
                 stored?.lastRename?.before &&
                 !hasTimestamp(stored.lastRename.before, state.settings)
             ) {
-                const beforeMeta = parseTitleMeta(stored.lastRename.before, state.settings);
+                const beforeMeta = parseTitleMeta(stored.lastRename.before, state.settings, extraTags);
                 if (alsoRemoveTags) {
                     nextTitle = beforeMeta.cleanTitle || stored.lastRename.before;
                 } else if (!hasTimestamp(currentTitle, state.settings)) {
@@ -1250,28 +1827,48 @@
                 }
             }
 
-            if (!nextTitle || nextTitle === currentTitle) {
-                if (manual) showToast('当前标题未检测到可移除的时间戳。', 'info');
+            const titleNeedsRename = Boolean(currentTitle && nextTitle && nextTitle !== currentTitle);
+            const localNeedsClear = hasLocalTs || (alsoRemoveTags && hasLocalTags);
+
+            if (!titleNeedsRename && !localNeedsClear) {
+                if (manual) showToast('当前标题未检测到可移除的时间戳或标签。', 'info');
                 return { ok: true, skipped: true };
             }
 
-            const res = await executeRenameForChat(canonical, convEl, nextTitle, {
-                allowScrollSearch,
-                allowUi,
-                sidebarMap,
-            });
-            if (!res.ok) {
-                if (manual && res.message) showToast(res.message, 'error');
-                return res;
+            let method = 'local';
+            if (titleNeedsRename) {
+                const res = await executeRenameForChat(canonical, convEl, nextTitle, {
+                    allowScrollSearch,
+                    allowUi,
+                    sidebarMap,
+                });
+                if (!res.ok) {
+                    if (manual && res.message) showToast(res.message, 'error');
+                    return res;
+                }
+                method = res.method;
             }
 
-            const record = { id: canonical, title: nextTitle, lastRename: null };
-            if (alsoRemoveTags) {
-                record.localTags = null;
+            const record = {
+                id: canonical,
+                title: titleNeedsRename ? nextTitle : currentTitle || stored?.title || '未命名对话',
+                lastRename: null,
+                localTimestamp: null,
+            };
+            if (titleNeedsRename) {
+                record.titleSource = 'rename';
             }
+            if (alsoRemoveTags) {
+                record.localTags = [];
+                record.appliedTags = null;
+            }
+
             await persistRenameOutcome(record, { unmarkProcessed: true }, batchContext);
-            if (manual) showToast(`已移除时间戳：${nextTitle}`, 'success');
-            return { ok: true, newTitle: nextTitle, method: res.method };
+            if (manual) {
+                const label = alsoRemoveTags ? '已移除时间戳与标签' : '已移除时间戳';
+                showToast(`${label}：${record.title}`, 'success');
+            }
+            return { ok: true, newTitle: record.title, method };
         } catch (err) {
             warn('移除时间戳失败:', err);
             if (manual) showToast(`移除时间戳失败：${err.message || '未知错误'}`, 'error');
@@ -1299,7 +1896,7 @@
         const canonical = canonicalChatId(chatId);
         const cleanTag = String(tag || '').trim();
 
-        // 选项 C：仅本地标签模式，直接写本地记录，无需修改 Gemini 标题
+        // 仅扩展内本地模式：直接写本地记录，无需修改 Gemini 标题
         if (state.settings.tagSyncMode === 'local_only') {
             const nextLocalTags = cleanTag ? [cleanTag] : [];
             await persistRenameOutcome({ id: canonical, localTags: nextLocalTags }, {}, batchContext);
@@ -1319,6 +1916,8 @@
                 sidebarMap,
                 chatsMap,
             });
+            const stored = chatsMap[canonical];
+            const extraTags = Array.isArray(stored?.appliedTags) ? stored.appliedTags : [];
 
             if (!convEl && !currentTitle && allowUi) {
                 await ensureSidebarExpanded();
@@ -1336,7 +1935,7 @@
                 return { ok: false, reason: 'not_found' };
             }
 
-            const meta = parseTitleMeta(currentTitle, state.settings);
+            const meta = parseTitleMeta(currentTitle, state.settings, extraTags);
             const pos = position || state.settings.position || 'prefix';
             const tagPart = cleanTag ? formatTag(cleanTag, state.settings.tagStyle) : '';
 
@@ -1368,7 +1967,17 @@
                 return res;
             }
 
-            await persistRenameOutcome({ id: canonical, title: nextTitle, localTags: null }, {}, batchContext);
+            await persistRenameOutcome(
+                {
+                    id: canonical,
+                    title: nextTitle,
+                    titleSource: 'rename',
+                    localTags: null,
+                    appliedTags: cleanTag ? [cleanTag] : null,
+                },
+                {},
+                batchContext
+            );
             if (manual) showToast(`已更新标签：${nextTitle}`, 'success');
             return { ok: true, newTitle: nextTitle, method: res.method };
         } catch (err) {
@@ -1500,7 +2109,7 @@
         scope = 'selected',
         tag = undefined,
         position = undefined,
-        alsoRemoveTags = false,
+        alsoRemoveTags = true,
         forceReapply = false,
         jobId = `job_${Date.now()}`,
     }) {
@@ -1512,17 +2121,22 @@
         state.batchState = { running: true, cancelled: false, jobId };
         let batchContext = null;
         try {
+            const chatsMap = await getChatsMap();
             let targets = Array.from(new Set((chatIds || []).map(canonicalChatId).filter(Boolean)));
 
             if (scope === 'untimestamped') {
-                await ensureSidebarExpanded();
-                const items = getConversationListElements(getSidebarRoot(), true);
+                const { entries } = await collectAllSidebarEntriesForReconcile();
                 targets = [];
-                for (const el of items) {
-                    const id = getElementChatId(el);
-                    const title = extractCleanTitle(el);
-                    if (id && title && !PLACEHOLDER_TITLES.has(title.toLowerCase()) && !hasTimestamp(title, state.settings)) {
-                        targets.push(id);
+                for (const entry of entries) {
+                    const stored = chatsMap[entry.id];
+                    if (
+                        entry.id &&
+                        entry.title &&
+                        !PLACEHOLDER_TITLES.has(entry.title.toLowerCase()) &&
+                        !hasTimestamp(entry.title, state.settings) &&
+                        !stored?.localTimestamp
+                    ) {
+                        targets.push(entry.id);
                     }
                 }
             }
@@ -1537,7 +2151,6 @@
                 return await hydrateChatsFromSidebar(targets, jobId);
             }
 
-            const chatsMap = await getChatsMap();
             batchContext = {
                 chatsMap,
                 pendingUpserts: new Map(),
@@ -1546,9 +2159,25 @@
             };
 
             const sidebarMap = buildSidebarElementsMap();
-            const isLocalTagOnly = action === 'set_tag' && state.settings.tagSyncMode === 'local_only';
+            const isLocalOnlyMode = state.settings.tagSyncMode === 'local_only';
+            const hasAnyGeminiSideBadgeToStrip =
+                action === 'remove_timestamp' &&
+                targets.some((id) => {
+                    const stored = chatsMap[id];
+                    const t = stored?.title || '';
+                    if (!t) return true;
+                    if (hasTimestamp(t, state.settings)) return true;
+                    if (alsoRemoveTags && extractTagsFromTitle(t, state.settings, stored?.appliedTags).length > 0) {
+                        return true;
+                    }
+                    return false;
+                });
 
-            if (!isLocalTagOnly) {
+            const isPureLocalBatch =
+                (isLocalOnlyMode && (action === 'add_timestamp' || action === 'set_tag')) ||
+                (action === 'remove_timestamp' && !hasAnyGeminiSideBadgeToStrip);
+
+            if (!isPureLocalBatch) {
                 const needDomScan =
                     !state.rpcTemplate?.rpcId ||
                     targets.some((id) => !sidebarMap.has(id) && !chatsMap[id]?.title && !state.capturedMeta.get(id)?.title);
@@ -1638,7 +2267,7 @@
                 reportProgress(id);
             };
 
-            if (isLocalTagOnly) {
+            if (isPureLocalBatch) {
                 for (let i = 0; i < total; i++) {
                     if (state.batchState.cancelled) break;
                     const id = targets[i];
@@ -1665,15 +2294,16 @@
                     recordResult(probeRes, probeId);
                 }
 
-                // 剩余条目走并发 RPC 通道，RPC 失败的进入 UI 兜底队列串行处理
+                // 剩余条目走低并发 RPC 通道，RPC 失败的进入 UI 兜底队列串行处理
                 const uiFallbackIds = [];
                 if (cursor < total && !state.batchState.cancelled) {
                     if (state.rpcTemplate?.rpcId) {
-                        const RPC_CONCURRENCY = 4;
+                        const RPC_CONCURRENCY = 2;
                         const remaining = targets.slice(cursor);
                         let nextIdx = 0;
 
-                        const worker = async () => {
+                        const worker = async (workerSlot) => {
+                            if (workerSlot > 0) await sleep(50 * workerSlot);
                             while (!state.batchState.cancelled) {
                                 const myIdx = nextIdx++;
                                 if (myIdx >= remaining.length) return;
@@ -1683,12 +2313,13 @@
                                     uiFallbackIds.push(id);
                                 } else {
                                     recordResult(res, id);
+                                    await sleep(45);
                                 }
                             }
                         };
 
                         const workerCount = Math.min(RPC_CONCURRENCY, remaining.length);
-                        await Promise.all(Array.from({ length: workerCount }, () => worker()));
+                        await Promise.all(Array.from({ length: workerCount }, (_, slot) => worker(slot)));
                     } else {
                         for (; cursor < total && !state.batchState.cancelled; cursor++) {
                             uiFallbackIds.push(targets[cursor]);
@@ -1765,8 +2396,11 @@
             if (extractChatId(location.pathname) !== chatId) return;
 
             const convEl = findConversationElement(chatId, { allowFirstFallback: true, ignoreEl });
-            if (convEl) {
-                const title = extractCleanTitle(convEl);
+            let title = convEl ? extractCleanTitle(convEl) : '';
+            if (!title && state.settings.tagSyncMode === 'local_only') {
+                title = state.capturedMeta.get(chatId)?.title || extractCurrentPageHeaderTitle() || '';
+            }
+            if (convEl || title) {
                 const isValidTitle = title && !PLACEHOLDER_TITLES.has(title.toLowerCase());
                 if (isValidTitle) {
                     if (hasTimestamp(title, state.settings)) {
@@ -1853,11 +2487,11 @@
 
         const removeBtn = createEl('button', {
             type: 'button',
-            title: '撤回或移除当前对话已添加的时间戳',
-            textContent: '↩️ 移除时间戳',
+            title: '撤回或移除当前对话已添加的时间戳与标签',
+            textContent: '↩️ 移除时间/标签',
         });
         removeBtn.addEventListener('click', () => {
-            removeTimestampFromChat(extractChatId(location.pathname), { manual: true, alsoRemoveTags: false });
+            removeTimestampFromChat(extractChatId(location.pathname), { manual: true, alsoRemoveTags: true });
         });
 
         const managerBtn = createEl('button', {
@@ -1875,19 +2509,58 @@
         document.body.appendChild(wrap);
     }
 
+    function checkPendingDeleteRemoval() {
+        if (!state.lastPendingDelete) return;
+        if (Date.now() - state.lastPendingDelete.at > 12000) {
+            state.lastPendingDelete = null;
+            return;
+        }
+        const targetId = state.lastPendingDelete.chatId;
+        const sidebar = getSidebarRoot();
+        if (!sidebar) return;
+        const stillInSidebar = findConversationByChatId(sidebar, targetId);
+        if (!stillInSidebar) {
+            state.lastPendingDelete = null;
+            state.capturedMeta.delete(targetId);
+            state.processedIds.delete(targetId);
+            sendRuntimeMessage({ type: 'DELETE_CHATS', ids: [targetId] });
+            log('检测到 Gemini 对话已被删除，已同步移除本地索引:', targetId);
+        }
+    }
+
     function bindUiAndRouteTrackers() {
         document.addEventListener(
             'pointerdown',
             (e) => {
                 const sidebar = getSidebarRoot();
-                if (!sidebar || !sidebar.contains(e.target)) return;
-                const item = e.target.closest('a[href], [data-test-id="conversation"], [role="listitem"], button');
-                if (!item) return;
+                if (sidebar && sidebar.contains(e.target)) {
+                    const rowItem = e.target.closest(SELECTORS.conversationList) ||
+                        e.target.closest('a[href], [data-test-id="conversation"], [role="listitem"], button');
+                    if (rowItem) {
+                        const rowChatId = getElementChatId(rowItem);
+                        if (rowChatId) {
+                            state.lastMenuContextChatId = rowChatId;
+                        }
+                        const text = (rowItem.textContent || '').trim();
+                        const isNewChatBtn = text.includes('发起新对话') || /new chat/i.test(text);
+                        state.lastSidebarNavClick = { time: Date.now(), chatId: rowChatId, isNewChatBtn };
+                    }
+                    return;
+                }
 
-                const text = (item.textContent || '').trim();
-                const isNewChatBtn = text.includes('发起新对话') || /new chat/i.test(text);
-                const clickedId = getElementChatId(item);
-                state.lastSidebarNavClick = { time: Date.now(), chatId: clickedId, isNewChatBtn };
+                // 若用户在菜单中点击“删除 / Delete”，标记待删除对话 ID 以便确认后立即从索引移除
+                const menuItem = e.target.closest?.(SELECTORS.menuItem);
+                if (menuItem && menuItem.closest(SELECTORS.menuPanel)) {
+                    const clone = menuItem.cloneNode(true);
+                    clone.querySelectorAll(SELECTORS.menuItemNoise).forEach((n) => n.remove());
+                    const text = (clone.textContent || '').replace(/\s+/g, ' ').trim();
+                    if (/^(删除|永久删除|Delete)$/i.test(text) || /删除|Delete/i.test(text)) {
+                        const targetId = state.lastMenuContextChatId || extractChatId(location.pathname);
+                        if (targetId) {
+                            state.lastPendingDelete = { chatId: canonicalChatId(targetId), at: Date.now() };
+                        }
+                    }
+                }
             },
             true
         );
@@ -1932,6 +2605,9 @@
                 if (aria.includes('发送') || aria.includes('send') || btn.classList.contains('send-button')) {
                     state.lastPromptSubmitTime = Date.now();
                     scheduleSync(2500);
+                } else if (state.lastPendingDelete) {
+                    setTimeout(checkPendingDeleteRemoval, 450);
+                    setTimeout(checkPendingDeleteRemoval, 1400);
                 }
             },
             true
@@ -1944,6 +2620,8 @@
         setInterval(() => handleRouteChange(location.pathname), ROUTE_POLL_INTERVAL_MS);
 
         const observer = new MutationObserver(() => {
+            reconcileOptimisticSidebarTitles();
+            checkPendingDeleteRemoval();
             scheduleSync(700);
         });
         observer.observe(document.body, { childList: true, subtree: true });
@@ -1960,12 +2638,15 @@
             if (msg.type === 'TRIGGER_REMOVE_CURRENT') {
                 removeTimestampFromChat(extractChatId(location.pathname), {
                     manual: true,
-                    alsoRemoveTags: Boolean(msg.alsoRemoveTags),
+                    alsoRemoveTags: msg.alsoRemoveTags !== false,
                 }).then(sendResponse);
                 return true;
             }
             if (msg.type === 'SYNC_NOW') {
-                syncVisibleChatsToStorage({ forceMessages: true }).then(() => sendResponse({ ok: true }));
+                syncVisibleChatsToStorage({
+                    forceMessages: true,
+                    fullReconcile: Boolean(msg.fullReconcile),
+                }).then(() => sendResponse({ ok: true }));
                 return true;
             }
             if (msg.type === 'BATCH_OPERATION') {

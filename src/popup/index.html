@@ -21,12 +21,13 @@
         <button id="btn-open-dashboard" class="btn btn-primary">📋 打开对话管理与导出面板</button>
         <div class="action-row">
             <button id="btn-rename-current" class="btn btn-secondary">🕒 补加当前时间戳</button>
-            <button id="btn-remove-current" class="btn btn-secondary">↩️ 移除当前时间戳</button>
+            <button id="btn-remove-current" class="btn btn-secondary">↩️ 移除时间与标签</button>
         </div>
         <div class="action-row">
             <button id="btn-batch-untimestamped" class="btn btn-secondary">⚡ 批量补加时间戳</button>
-            <button id="btn-sync-now" class="btn btn-secondary">🔄 同步列表</button>
+            <button id="btn-batch-remove-all" class="btn btn-secondary">🧹 批量移除时间/标签</button>
         </div>
+        <button id="btn-sync-now" class="btn btn-secondary">🔄 同步 Gemini 对话列表</button>
         <div id="status-msg" class="status-msg"></div>
     </section>
 
@@ -78,7 +79,7 @@
         </div>
 
         <label class="field">
-            <span>标签同步方式</span>
+            <span>添加与同步方式</span>
             <select id="opt-tag-sync-mode"></select>
         </label>
 

@@ -61,10 +61,11 @@
         return `${style.open}${clean}${style.close}`;
     }
 
-    function getTagList(settings) {
+    function getTagList(settings, extraTags = []) {
         const raw = settings?.tagList;
-        if (!Array.isArray(raw)) return [...(ns.DEFAULT_TAGS || [])];
-        return Array.from(new Set(raw.map((t) => String(t || '').trim()).filter(Boolean)));
+        const base = Array.isArray(raw) ? raw : [...(ns.DEFAULT_TAGS || [])];
+        const extras = Array.isArray(extraTags) ? extraTags : [];
+        return Array.from(new Set([...base, ...extras].map((t) => String(t || '').trim()).filter(Boolean)));
     }
 
     function buildTagVariantsRegex(tag) {
@@ -76,9 +77,9 @@
         );
     }
 
-    function extractTagsFromTitle(title, settings) {
+    function extractTagsFromTitle(title, settings, extraTags = []) {
         if (!title) return [];
-        const tagList = getTagList(settings);
+        const tagList = getTagList(settings, extraTags);
         const found = [];
         for (const tag of tagList) {
             const re = buildTagVariantsRegex(tag);
@@ -89,19 +90,24 @@
         return found;
     }
 
-    function stripTagsFromTitle(title, settings) {
+    function stripTagsFromTitle(title, settings, extraTags = []) {
         if (!title) return '';
         let out = String(title).trim();
-        const tagList = getTagList(settings);
-        for (const tag of tagList) {
-            const escaped = escapeRegExp(tag);
-            const re = new RegExp(
-                `(^|[\\s\\]】)])(?:\\[${escaped}\\]|【${escaped}】|\\(${escaped}\\)|#${escaped})(?=$|[\\s\\[【(#])`,
-                'g'
-            );
-            out = out.replace(re, '$1 ');
+        const tagList = getTagList(settings, extraTags);
+        for (let pass = 0; pass < 2; pass++) {
+            const before = out;
+            for (const tag of tagList) {
+                const escaped = escapeRegExp(tag);
+                const re = new RegExp(
+                    `(^|[\\s\\]】)])(?:\\[${escaped}\\]|【${escaped}】|\\(${escaped}\\)|#${escaped})(?=$|[\\s\\[【(#])`,
+                    'g'
+                );
+                out = out.replace(re, '$1 ');
+            }
+            out = out.replace(/\s+/g, ' ').trim();
+            if (out === before) break;
         }
-        return out.replace(/\s+/g, ' ').trim();
+        return out;
     }
 
     function formatDisplayDate(ms) {
@@ -182,8 +188,8 @@
         return Boolean(matchTimestampEdge(title, settings));
     }
 
-    function buildKnownTagUnitPattern(settings) {
-        const tagList = getTagList(settings);
+    function buildKnownTagUnitPattern(settings, extraTags = []) {
+        const tagList = getTagList(settings, extraTags);
         if (tagList.length === 0) return null;
         const alts = tagList.map((tag) => {
             const e = escapeRegExp(tag);
@@ -192,10 +198,10 @@
         return `(?:${alts.join('|')})`;
     }
 
-    function stripTimestamp(title, settings) {
+    function stripTimestamp(title, settings, extraTags = []) {
         if (!title) return '';
         let out = String(title).trim();
-        const tagUnit = buildKnownTagUnitPattern(settings);
+        const tagUnit = buildKnownTagUnitPattern(settings, extraTags);
         const corePatterns = [...CORE_TIMESTAMP_PATTERNS];
         try {
             const core = templateToCorePattern(getActiveTemplate(settings));
@@ -207,7 +213,7 @@
         const leadingTagsRe = tagUnit ? `(?:${tagUnit}\\s*)*` : '';
         const trailingTagsRe = tagUnit ? `(?:\\s*${tagUnit})*` : '';
 
-        for (let i = 0; i < 2; i++) {
+        for (let i = 0; i < 3; i++) {
             let changed = false;
             for (const core of corePatterns) {
                 const prefixRe = new RegExp(`^(${leadingTagsRe})${core}(?:\\s+|(?=[【\\[(#])|$)`);
@@ -229,18 +235,18 @@
         return out.replace(/^[|｜\-–—]\s*/, '').replace(/\s*[|｜\-–—]$/, '').trim();
     }
 
-    function stripTimestampAndTags(title, settings) {
-        const noTs = stripTimestamp(title, settings);
-        const noTags = stripTagsFromTitle(noTs, settings);
-        return stripTimestamp(noTags, settings);
+    function stripTimestampAndTags(title, settings, extraTags = []) {
+        const noTs = stripTimestamp(title, settings, extraTags);
+        const noTags = stripTagsFromTitle(noTs, settings, extraTags);
+        return stripTimestamp(noTags, settings, extraTags);
     }
 
     /** 解析标题中的所有结构化信息：纯标题、时间戳、位置、标签列表。 */
-    function parseTitleMeta(title, settings) {
+    function parseTitleMeta(title, settings, extraTags = []) {
         const raw = String(title || '').trim();
-        const tags = extractTagsFromTitle(raw, settings);
+        const tags = extractTagsFromTitle(raw, settings, extraTags);
         const edge = matchTimestampEdge(raw, settings);
-        const cleanTitle = stripTimestampAndTags(raw, settings) || raw;
+        const cleanTitle = stripTimestampAndTags(raw, settings, extraTags) || raw;
         const parsedMs = parseTimestampFromTitle(raw);
         return {
             rawTitle: raw,
@@ -251,6 +257,40 @@
             parsedMs,
             tags,
         };
+    }
+
+    /** 结合 Gemini 原生标题与扩展内本地时间戳/标签，生成用于界面展示和导出的完整标题。 */
+    function buildDisplayTitleFromRecord(record, settings = DEFAULT_SETTINGS) {
+        const s = { ...DEFAULT_SETTINGS, ...(settings || {}) };
+        const rawTitle = String(record?.title || '').trim() || '未命名对话';
+        const extraTags = Array.isArray(record?.appliedTags) ? record.appliedTags : [];
+        const meta = parseTitleMeta(rawTitle, s, extraTags);
+
+        const localTags = Array.isArray(record?.localTags) ? record.localTags.filter(Boolean) : [];
+        const mergedTags = Array.from(new Set([...meta.tags, ...localTags]));
+        const hasLocalTs = Boolean(record?.localTimestamp && (record.localTimestamp.text || record.localTimestamp.ms));
+
+        // 若没有扩展内本地追加的时间戳与标签，直接保留原展示标题
+        if (!hasLocalTs && localTags.length === 0) {
+            return rawTitle;
+        }
+
+        const pos = record?.localTimestamp?.position || s.position || 'prefix';
+        const timePart = meta.hasTimestamp
+            ? meta.timestampText
+            : hasLocalTs
+              ? record.localTimestamp.text || formatTimestamp(record.localTimestamp.ms, getActiveTemplate(s))
+              : '';
+        let normalizedTime = String(timePart || '').trim();
+        if (pos === 'suffix' && normalizedTime.endsWith('|')) {
+            normalizedTime = normalizedTime.replace(/\s*\|$/, '').trim();
+        }
+        const tagPart = mergedTags.map((t) => formatTag(t, s.tagStyle)).filter(Boolean).join(' ');
+        const badges = [normalizedTime, tagPart].filter(Boolean).join(' ').trim();
+        if (!badges) return meta.cleanTitle || rawTitle;
+
+        const core = meta.cleanTitle || rawTitle;
+        return (pos === 'suffix' ? `${core} ${badges}` : `${badges} ${core}`).replace(/\s+/g, ' ').trim();
     }
 
     /** 构造带时间戳和可选标签的新标题（支持前缀/后缀位置）。 */
@@ -386,6 +426,7 @@
         stripTimestampAndTags,
         parseTitleMeta,
         buildFormattedTitle,
+        buildDisplayTitleFromRecord,
         parseTimestampFromTitle,
         normalizeApiTimestamp,
     };

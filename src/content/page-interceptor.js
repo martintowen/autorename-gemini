@@ -194,33 +194,37 @@
         let foundSuccess = false;
         let foundError = false;
 
-        const checkParsed = (parsed) => {
-            if (!Array.isArray(parsed)) return;
-            const list = typeof parsed[0] === 'string' ? [parsed] : parsed;
-            for (const item of list) {
-                if (!Array.isArray(item)) continue;
-                if (item[0] === 'wrb.fr' && item[1] === rpcId) {
-                    if (Array.isArray(item[5])) {
-                        foundError = true;
-                    } else {
-                        foundSuccess = true;
-                    }
-                } else if (item[0] === 'er') {
+        const walkParsed = (node, depth = 0) => {
+            if (!Array.isArray(node) || depth > 5) return;
+            if (node[0] === 'wrb.fr' && node[1] === rpcId) {
+                if (Array.isArray(node[5])) {
                     foundError = true;
+                } else {
+                    foundSuccess = true;
+                }
+                return;
+            }
+            if (node[0] === 'er') {
+                foundError = true;
+                return;
+            }
+            for (const item of node) {
+                if (Array.isArray(item)) {
+                    walkParsed(item, depth + 1);
                 }
             }
         };
 
         const direct = safeJsonParse(cleaned);
         if (direct) {
-            checkParsed(direct);
+            walkParsed(direct);
         } else {
             for (const line of cleaned.split(/\r?\n/)) {
                 const trimmed = line.trim();
                 if (!trimmed || /^\d+$/.test(trimmed)) continue;
                 if (trimmed.startsWith('[')) {
                     const parsed = safeJsonParse(trimmed);
-                    if (parsed) checkParsed(parsed);
+                    if (parsed) walkParsed(parsed);
                 }
             }
         }
@@ -296,7 +300,7 @@
                     ok: false,
                     reason: resp.status === 429 ? 'rate_limited' : 'http_error',
                     status: resp.status,
-                    shouldFallback: resp.status !== 429,
+                    shouldFallback: true,
                 };
             }
             const text = await resp.text();
@@ -353,7 +357,16 @@
                 const req = args[0];
                 const url = typeof req === 'string' ? req : req?.url || '';
                 const body = args[1]?.body;
-                inspectOutgoingBatchexecute(url, body);
+                if (body !== undefined) {
+                    inspectOutgoingBatchexecute(url, body);
+                } else if (typeof Request !== 'undefined' && req instanceof Request && req.method === 'POST') {
+                    req.clone()
+                        .text()
+                        .then((txt) => inspectOutgoingBatchexecute(url, txt))
+                        .catch(() => {});
+                } else {
+                    inspectOutgoingBatchexecute(url, null);
+                }
             } catch {
                 // ignore
             }

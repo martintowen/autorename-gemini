@@ -62,7 +62,7 @@
         return results;
     }
 
-    function collectTimestampsInShallowNode(node, maxDepth = 3) {
+    function collectTimestampsInShallowNode(node, maxDepth = 3, rootChatId = '') {
         const out = [];
         const walk = (val, depth) => {
             if (depth > maxDepth || val === null || val === undefined) return;
@@ -72,6 +72,13 @@
                 return;
             }
             if (Array.isArray(val)) {
+                // 若子数组属于另一条对话，不借用其时间戳
+                if (
+                    depth > 0 &&
+                    val.some((x) => typeof x === 'string' && CHAT_ID_RE.test(x) && x !== rootChatId)
+                ) {
+                    return;
+                }
                 for (let i = 0; i < val.length && i < 20; i++) {
                     walk(val[i], depth + 1);
                 }
@@ -81,30 +88,46 @@
         return out;
     }
 
-    function pickCandidateTitle(arr) {
-        const strings = [];
-        for (const item of arr) {
+    function isLikelyNonTitleToken(s) {
+        if (!s || CHAT_ID_RE.test(s) || RESPONSE_ID_RE.test(s)) return true;
+        if (/^https?:\/\//i.test(s) || /^[0-9a-f]{16,}$/i.test(s)) return true;
+        if (/^[a-z]{2}(?:-[A-Za-z]{2,4})?$/.test(s)) return true; // locale codes like en, zh-CN
+        if (/^[a-z]+\/[a-z0-9.+-]+$/i.test(s)) return true; // mime types
+        if (/^\d+$/.test(s) || /^(true|false|null|undefined|generic)$/i.test(s)) return true;
+        return false;
+    }
+
+    function pickCandidateTitle(arr, idIdx = 0) {
+        // Gemini 会话元组通常为 ["c_xxx", "标题", ...]，优先只检查 ID 紧随其后的位置
+        for (let i = idIdx + 1; i < Math.min(arr.length, idIdx + 4); i++) {
+            const item = arr[i];
             if (typeof item !== 'string') continue;
             const s = item.replace(/\s+/g, ' ').trim();
-            if (!s || CHAT_ID_RE.test(s) || RESPONSE_ID_RE.test(s)) continue;
-            if (/^https?:\/\//i.test(s) || /^[0-9a-f]{16,}$/i.test(s)) continue;
+            if (isLikelyNonTitleToken(s)) continue;
             if (s.length >= 1 && s.length <= 200) {
-                strings.push(s);
+                return s;
             }
         }
-        return strings[0] || '';
+        return '';
     }
 
     /**
      * 从解包后的 payload 中提取带真实时间戳的对话列表与消息记录。
      */
-    function extractRecordsFromPayload(payload, currentChatIdHint = '') {
+    function extractRecordsFromPayload(payload, currentChatIdHint = '', source = 'api') {
         const chatsById = new Map();
 
         const recordChat = (rawId, title, timestamps) => {
             const id = canonicalChatId(rawId);
             if (!id) return;
-            const prev = chatsById.get(id) || { id, title: '', createdAt: null, updatedAt: null, timestampSource: 'api' };
+            const prev = chatsById.get(id) || {
+                id,
+                title: '',
+                titleSource: source,
+                createdAt: null,
+                updatedAt: null,
+                timestampSource: source,
+            };
 
             if (title && !prev.title) {
                 prev.title = title;
@@ -131,16 +154,18 @@
 
             // 模式 1：数组元素中直接含 c_<hex> 对话 ID，且同层带有标题/时间戳
             let directChatId = null;
+            let directIdx = -1;
             for (let i = 0; i < Math.min(node.length, 6); i++) {
                 if (typeof node[i] === 'string' && CHAT_ID_RE.test(node[i])) {
                     directChatId = node[i];
+                    directIdx = i;
                     break;
                 }
             }
 
             if (directChatId) {
-                const title = pickCandidateTitle(node);
-                const timestamps = collectTimestampsInShallowNode(node, 2);
+                const title = pickCandidateTitle(node, directIdx);
+                const timestamps = collectTimestampsInShallowNode(node, 3, directChatId);
                 if (title || timestamps.length > 0) {
                     recordChat(directChatId, title, timestamps);
                 }
@@ -164,6 +189,37 @@
         return Array.from(chatsById.values()).filter((item) => item.title || item.createdAt || item.updatedAt);
     }
 
+    function extractBalancedJsonArray(text, openBracketIdx) {
+        if (openBracketIdx < 0 || text[openBracketIdx] !== '[') return null;
+        let depth = 0;
+        let inString = false;
+        let escaped = false;
+        for (let i = openBracketIdx; i < text.length; i++) {
+            const ch = text[i];
+            if (inString) {
+                if (escaped) {
+                    escaped = false;
+                } else if (ch === '\\') {
+                    escaped = true;
+                } else if (ch === '"') {
+                    inString = false;
+                }
+                continue;
+            }
+            if (ch === '"') {
+                inString = true;
+            } else if (ch === '[') {
+                depth++;
+            } else if (ch === ']') {
+                depth--;
+                if (depth === 0) {
+                    return text.slice(openBracketIdx, i + 1);
+                }
+            }
+        }
+        return null;
+    }
+
     /**
      * 从页面初始化的 inline <script>（如 AF_initDataCallback）中解析对话时间戳。
      */
@@ -174,15 +230,27 @@
             const text = s.textContent || '';
             if (!text.includes('c_') && !text.includes('AF_initDataCallback')) continue;
 
-            // 匹配 AF_initDataCallback({..., data:...}) 中的 data 数组
-            const cbMatch = text.match(/AF_initDataCallback\s*\(\s*(\{[\s\S]*\})\s*\)\s*;?\s*$/);
-            if (cbMatch) {
-                const dataMatch = cbMatch[1].match(/data\s*:\s*(\[[\s\S]*?\])\s*(?:,\s*sideChannel|\}\s*$)/);
-                if (dataMatch) {
-                    const parsed = safeJsonParse(dataMatch[1]);
-                    if (parsed) {
-                        for (const rec of extractRecordsFromPayload(parsed)) {
+            // 匹配 AF_initDataCallback({..., data:[...]}) 中的 data 数组（括号配对，避免字符串里的 } 截断）
+            const dataKeyRe = /data\s*:\s*\[/g;
+            let dk;
+            while ((dk = dataKeyRe.exec(text)) !== null) {
+                const openIdx = text.indexOf('[', dk.index);
+                const jsonSlice = extractBalancedJsonArray(text, openIdx);
+                if (!jsonSlice) continue;
+                const parsed = safeJsonParse(jsonSlice);
+                if (parsed) {
+                    for (const rec of extractRecordsFromPayload(parsed, '', 'ssr')) {
+                        const prev = collected.get(rec.id);
+                        if (!prev) {
                             collected.set(rec.id, rec);
+                        } else {
+                            if (!prev.title && rec.title) prev.title = rec.title;
+                            if (rec.createdAt) {
+                                prev.createdAt = prev.createdAt ? Math.min(prev.createdAt, rec.createdAt) : rec.createdAt;
+                            }
+                            if (rec.updatedAt) {
+                                prev.updatedAt = prev.updatedAt ? Math.max(prev.updatedAt, rec.updatedAt) : rec.updatedAt;
+                            }
                         }
                     }
                 }
@@ -203,7 +271,14 @@
                     if (ts) timestamps.push(ts);
                 }
                 if (timestamps.length > 0) {
-                    const prev = collected.get(id) || { id, title: '', createdAt: null, updatedAt: null, timestampSource: 'ssr' };
+                    const prev = collected.get(id) || {
+                        id,
+                        title: '',
+                        titleSource: 'ssr',
+                        createdAt: null,
+                        updatedAt: null,
+                        timestampSource: 'ssr',
+                    };
                     const minTs = Math.min(...timestamps);
                     const maxTs = Math.max(...timestamps);
                     prev.createdAt = prev.createdAt ? Math.min(prev.createdAt, minTs) : minTs;

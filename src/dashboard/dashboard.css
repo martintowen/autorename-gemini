@@ -199,6 +199,18 @@ body {
     color: #dc2626;
 }
 
+.btn-danger-outline {
+    color: #dc2626;
+    border-color: rgba(220, 38, 38, 0.35);
+    background: rgba(220, 38, 38, 0.05);
+    font-weight: 500;
+}
+
+.btn-danger-outline:hover {
+    background: rgba(220, 38, 38, 0.12);
+    border-color: rgba(220, 38, 38, 0.55);
+}
+
 .showing-count {
     color: var(--muted);
     font-size: 12.5px;

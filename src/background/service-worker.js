@@ -37,6 +37,17 @@ importScripts('../shared/constants.js', '../shared/timestamp.js', '../shared/sto
             return true;
         }
 
+        if (msg.type === 'RECONCILE_CHATS') {
+            enqueueWrite(() =>
+                storage.reconcileChats(msg.records || [], msg.liveIds || [], {
+                    pruneMissing: Boolean(msg.pruneMissing),
+                })
+            )
+                .then((res) => sendResponse({ ok: true, removedCount: res?.removedCount || 0 }))
+                .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+            return true;
+        }
+
         if (msg.type === 'DELETE_CHATS') {
             enqueueWrite(() => storage.deleteChats(msg.ids))
                 .then(() => sendResponse({ ok: true }))

@@ -74,7 +74,7 @@
 
     ns.TAG_SYNC_MODES = {
         sync_title: { label: '同步到 Gemini 标题（侧边栏可见）' },
-        local_only: { label: '仅扩展内本地标签（毫秒级，不改 Gemini 标题）' },
+        local_only: { label: '仅在扩展内添加标签和时间戳（毫秒级，不改 Gemini 标题）' },
     };
 
     ns.DEFAULT_TAGS = ['归档', '学习', '工作', '重要'];
@@ -139,7 +139,7 @@
             'button[aria-label*="Expand"]',
         ],
         conversationList:
-            '[data-test-id="conversation"], .conversation, [class*="conversation-item"], a[href*="/app/"]',
+            '[data-test-id="conversation"], .conversation, .conversation-item, a[href*="/app/"]',
         conversationAttr:
             '[data-test-id="conversation"], [data-conversation-id], [jslog], [role="listitem"], [role="button"]',
         activeConversation: [
