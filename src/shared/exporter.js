@@ -2,7 +2,9 @@
     'use strict';
 
     const ns = (root.GeminiExt = root.GeminiExt || {});
-    const { formatDisplayDate } = ns.timestamp;
+    const { formatDisplayDate, stripTimestampAndTags } = ns.timestamp;
+    const normalizeChatId = (raw) =>
+        ns.storage?.canonicalChatId ? ns.storage.canonicalChatId(raw) : String(raw || '').trim().replace(/^c_/, '');
 
     function sanitizeFilename(name, fallback = 'gemini-chat') {
         const cleaned = String(name || '')
@@ -441,6 +443,190 @@ ${bodyHtml}
         return `${base}.${ext}`;
     }
 
+    function buildTitleBackupPayload(chats, settings = {}) {
+        const list = Array.isArray(chats) ? chats : [];
+        const items = [];
+        const seen = new Set();
+        for (const c of list) {
+            const id = normalizeChatId(c?.id);
+            if (!id || seen.has(id)) continue;
+            seen.add(id);
+            items.push({
+                id,
+                title: String(c.title || '').trim(),
+                url: c.url || `https://gemini.google.com/app/${id}`,
+                localTimestamp:
+                    c.localTimestamp && typeof c.localTimestamp === 'object'
+                        ? {
+                              ms: Number(c.localTimestamp.ms) || Date.now(),
+                              text: String(c.localTimestamp.text || ''),
+                              position: c.localTimestamp.position === 'suffix' ? 'suffix' : 'prefix',
+                          }
+                        : null,
+                localTags: Array.isArray(c.localTags) ? c.localTags.filter(Boolean) : [],
+                appliedTags: Array.isArray(c.appliedTags) && c.appliedTags.length > 0 ? c.appliedTags.filter(Boolean) : null,
+            });
+        }
+        return {
+            type: 'gemini-ext-title-backup',
+            schemaVersion: 1,
+            exportedAt: new Date().toISOString(),
+            tagSyncMode: settings.tagSyncMode || 'sync_title',
+            count: items.length,
+            items,
+        };
+    }
+
+    function parseTitleBackupJson(jsonText) {
+        if (!jsonText || typeof jsonText !== 'string') {
+            return { ok: false, error: '文件内容为空' };
+        }
+        let parsed;
+        try {
+            parsed = JSON.parse(jsonText);
+        } catch {
+            return { ok: false, error: 'JSON 格式解析失败，请确认选择的是有效的备份文件' };
+        }
+
+        const rawItems = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.items) ? parsed.items : null;
+        if (!rawItems) {
+            return { ok: false, error: '备份文件缺少 items 列表字段' };
+        }
+        if (parsed && !Array.isArray(parsed) && parsed.type && parsed.type !== 'gemini-ext-title-backup') {
+            return { ok: false, error: `不支持的备份类型：${parsed.type}` };
+        }
+
+        const items = [];
+        const seen = new Set();
+        for (const entry of rawItems) {
+            const id = normalizeChatId(entry?.id);
+            const title = typeof entry?.title === 'string' ? entry.title.trim() : '';
+            if (!id || !title || seen.has(id)) continue;
+            seen.add(id);
+            items.push({
+                id,
+                title,
+                url: typeof entry.url === 'string' && entry.url ? entry.url : `https://gemini.google.com/app/${id}`,
+                localTimestamp:
+                    entry.localTimestamp && typeof entry.localTimestamp === 'object'
+                        ? {
+                              ms: Number(entry.localTimestamp.ms) || Date.now(),
+                              text: String(entry.localTimestamp.text || ''),
+                              position: entry.localTimestamp.position === 'suffix' ? 'suffix' : 'prefix',
+                          }
+                        : null,
+                localTags: Array.isArray(entry.localTags)
+                    ? Array.from(new Set(entry.localTags.map((t) => String(t || '').trim()).filter(Boolean)))
+                    : [],
+                appliedTags:
+                    Array.isArray(entry.appliedTags) && entry.appliedTags.length > 0
+                        ? Array.from(new Set(entry.appliedTags.map((t) => String(t || '').trim()).filter(Boolean)))
+                        : null,
+            });
+        }
+
+        if (items.length === 0) {
+            return { ok: false, error: '备份文件中没有有效的对话命名记录' };
+        }
+
+        return {
+            ok: true,
+            backup: {
+                exportedAt: parsed?.exportedAt || null,
+                tagSyncMode: parsed?.tagSyncMode || null,
+                count: items.length,
+                items,
+            },
+        };
+    }
+
+    /**
+     * 基于备份文件与当前对话映射计算差量恢复计划：仅处理备份文件中存在的对话，绝不改动新增对话。
+     */
+    function buildTitleRestorePlan(backupItems, currentChats, { mode = 'as_backup', settings = {} } = {}) {
+        const currentById = new Map();
+        for (const c of Array.isArray(currentChats) ? currentChats : []) {
+            const id = normalizeChatId(c?.id);
+            if (id) currentById.set(id, c);
+        }
+
+        const backupIds = new Set();
+        const changed = [];
+        const unchanged = [];
+        const missing = [];
+
+        for (const item of Array.isArray(backupItems) ? backupItems : []) {
+            const id = normalizeChatId(item?.id);
+            if (!id) continue;
+            backupIds.add(id);
+
+            const current = currentById.get(id);
+            if (!current) {
+                missing.push(item);
+                continue;
+            }
+
+            const isClean = mode === 'clean_title';
+            const cleanStripped = isClean
+                ? stripTimestampAndTags(item.title, settings, item.appliedTags || []) || item.title
+                : item.title;
+            const targetTitle = String(cleanStripped || item.title || '').trim();
+            const targetLocalTimestamp = isClean ? null : item.localTimestamp || null;
+            const targetLocalTags = isClean ? [] : Array.isArray(item.localTags) ? item.localTags : [];
+            const targetAppliedTags = isClean
+                ? null
+                : Array.isArray(item.appliedTags) && item.appliedTags.length > 0
+                  ? item.appliedTags
+                  : null;
+
+            const curTitle = String(current.title || '').trim();
+            const needsGeminiRename = Boolean(targetTitle && targetTitle !== curTitle);
+            const curLocalTsJson = JSON.stringify(current.localTimestamp ?? null);
+            const targetLocalTsJson = JSON.stringify(targetLocalTimestamp ?? null);
+            const curLocalTagsJson = JSON.stringify(Array.isArray(current.localTags) ? current.localTags : []);
+            const targetLocalTagsJson = JSON.stringify(targetLocalTags);
+            const curAppliedTagsJson = JSON.stringify(
+                Array.isArray(current.appliedTags) && current.appliedTags.length > 0 ? current.appliedTags : null
+            );
+            const targetAppliedTagsJson = JSON.stringify(targetAppliedTags);
+
+            const needsLocalUpdate =
+                curLocalTsJson !== targetLocalTsJson ||
+                curLocalTagsJson !== targetLocalTagsJson ||
+                curAppliedTagsJson !== targetAppliedTagsJson;
+
+            if (!needsGeminiRename && !needsLocalUpdate) {
+                unchanged.push(item);
+                continue;
+            }
+
+            changed.push({
+                id,
+                currentTitle: curTitle,
+                currentDisplayTitle: current.displayTitle || curTitle,
+                targetTitle,
+                targetLocalTimestamp,
+                targetLocalTags,
+                targetAppliedTags,
+                needsGeminiRename,
+                needsLocalUpdate,
+            });
+        }
+
+        let untouchedNewCount = 0;
+        for (const id of currentById.keys()) {
+            if (!backupIds.has(id)) untouchedNewCount++;
+        }
+
+        return {
+            totalBackup: backupIds.size,
+            changed,
+            unchanged,
+            missing,
+            untouchedNewCount,
+        };
+    }
+
     ns.exporter = {
         sanitizeFilename,
         getFormatMeta,
@@ -448,5 +634,8 @@ ${bodyHtml}
         markdownToPlainText,
         serializeChat,
         buildExportFilename,
+        buildTitleBackupPayload,
+        parseTitleBackupJson,
+        buildTitleRestorePlan,
     };
 })(typeof globalThis !== 'undefined' ? globalThis : self);

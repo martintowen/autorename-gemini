@@ -2240,9 +2240,79 @@
         }
     }
 
+    async function restoreTitleFromBackupItem(
+        item,
+        { allowScrollSearch = false, batchContext = null, sidebarMap = null, allowUi = true } = {}
+    ) {
+        const canonical = canonicalChatId(item?.id);
+        const targetTitle = String(item?.title || '').trim();
+        if (!canonical || !targetTitle) {
+            return { ok: false, reason: 'invalid_item' };
+        }
+
+        const chatsMap = batchContext?.chatsMap || (await getChatsMap());
+        const stored = chatsMap[canonical];
+        let { convEl, title: currentTitle } = resolveTargetChatContext(canonical, {
+            allowFirstFallback: false,
+            allowScrollSearch,
+            sidebarMap,
+            chatsMap,
+        });
+
+        if (!convEl && !currentTitle && allowUi) {
+            await ensureSidebarExpanded();
+            convEl = findConversationElement(canonical, { allowFirstFallback: false });
+            if (!convEl && allowScrollSearch) {
+                convEl = await findConversationWithScroll(canonical);
+            }
+            if (convEl) {
+                currentTitle = extractCleanTitle(convEl);
+            }
+        }
+
+        const targetLocalTimestamp = item.localTimestamp || null;
+        const targetLocalTags = Array.isArray(item.localTags) ? item.localTags : [];
+        const targetAppliedTags =
+            Array.isArray(item.appliedTags) && item.appliedTags.length > 0 ? item.appliedTags : null;
+
+        let method = 'local';
+        if (currentTitle !== targetTitle) {
+            if (!convEl && !currentTitle) {
+                return { ok: false, reason: 'not_found' };
+            }
+            const res = await executeRenameForChat(canonical, convEl, targetTitle, {
+                allowScrollSearch,
+                allowUi,
+                sidebarMap,
+            });
+            if (!res.ok) {
+                return res;
+            }
+            method = res.method;
+        }
+
+        const record = {
+            id: canonical,
+            title: targetTitle,
+            titleSource: currentTitle !== targetTitle ? 'rename' : stored?.titleSource || 'dom',
+            lastRename: null,
+            localTimestamp: targetLocalTimestamp,
+            localTags: targetLocalTags,
+            appliedTags: targetAppliedTags,
+        };
+        const shouldBeProcessed = hasTimestamp(targetTitle, state.settings) || Boolean(targetLocalTimestamp);
+        await persistRenameOutcome(
+            record,
+            shouldBeProcessed ? { markProcessed: true } : { unmarkProcessed: true },
+            batchContext
+        );
+        return { ok: true, newTitle: targetTitle, method };
+    }
+
     async function runBatchOperation({
         action,
         chatIds = [],
+        restoreItems = [],
         scope = 'selected',
         tag = undefined,
         position = undefined,
@@ -2259,9 +2329,19 @@
         let batchContext = null;
         try {
             const chatsMap = await getChatsMap();
-            let targets = Array.from(new Set((chatIds || []).map(canonicalChatId).filter(Boolean)));
+            const restoreItemById = new Map();
+            if (action === 'restore_titles' && Array.isArray(restoreItems)) {
+                for (const it of restoreItems) {
+                    const id = canonicalChatId(it?.id);
+                    if (id && it?.title) restoreItemById.set(id, { ...it, id });
+                }
+            }
+            let targets =
+                action === 'restore_titles'
+                    ? Array.from(restoreItemById.keys())
+                    : Array.from(new Set((chatIds || []).map(canonicalChatId).filter(Boolean)));
 
-            if (scope && scope !== 'selected') {
+            if (action !== 'restore_titles' && scope && scope !== 'selected') {
                 const { entries } = await collectAllSidebarEntriesForReconcile();
                 const entryById = new Map(entries.map((e) => [e.id, e]));
                 const allIds = Array.from(new Set([...entries.map((e) => e.id), ...Object.keys(chatsMap)]));
@@ -2409,6 +2489,15 @@
                         tag,
                         position,
                         manual: false,
+                        allowScrollSearch,
+                        batchContext,
+                        sidebarMap,
+                        allowUi,
+                    });
+                }
+                if (action === 'restore_titles') {
+                    const item = restoreItemById.get(id);
+                    return restoreTitleFromBackupItem(item, {
                         allowScrollSearch,
                         batchContext,
                         sidebarMap,

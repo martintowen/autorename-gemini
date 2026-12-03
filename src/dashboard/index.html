@@ -12,7 +12,7 @@
             <button id="btn-theme" class="icon-btn" title="切换浅色/深色主题">☀️</button>
             <img src="../../icons/icon48.png" alt="Logo" class="brand-logo" />
             <h1 class="brand-title">Browse Gemini Chats</h1>
-            <span class="version-badge">v2.2.0</span>
+            <span class="version-badge">v2.3.0</span>
         </div>
 
         <div class="topbar-center">
@@ -62,6 +62,9 @@
             <button id="btn-manage-tags" class="btn-ghost">⚙️ 标签与命名设置</button>
             <button id="btn-hydrate-missing" class="btn-ghost" title="自动加载缺失或未含 Markdown 格式的正文，便于全文搜索与完整导出">📥 补全/升级正文</button>
             <button id="btn-sync-tabs" class="btn-ghost">🔄 同步 Gemini 页面</button>
+            <button id="btn-backup-titles" class="btn-ghost" title="导出所有对话命名与标签的 JSON 备份文件，便于日后一键恢复">💾 备份命名</button>
+            <button id="btn-restore-titles" class="btn-ghost" title="从命名备份 JSON 文件恢复（仅恢复备份内的对话，不影响新增对话）">📂 恢复命名</button>
+            <input type="file" id="restore-file-input" accept=".json,application/json" style="display: none;" />
         </div>
     </section>
 
@@ -185,6 +188,40 @@
                         <button id="cfg-add-tag-btn" class="btn-primary">添加标签</button>
                     </div>
                     <div id="cfg-tag-list" class="cfg-tag-list"></div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Restore Titles Preview Modal -->
+    <div id="restore-modal-backdrop" class="modal-backdrop" style="display: none;">
+        <div class="modal-card modal-card-md" role="dialog" aria-modal="true">
+            <div class="modal-header">
+                <div class="modal-title-wrap">
+                    <h2>导入命名备份与差异确认</h2>
+                    <div id="restore-modal-meta" class="modal-meta"></div>
+                </div>
+                <button id="restore-modal-close" class="icon-btn" title="关闭">✕</button>
+            </div>
+            <div class="modal-body">
+                <div class="preview-notice">
+                    安全说明：仅恢复备份文件中已存在的对话；备份之后新增的对话不会被修改或删除。
+                </div>
+                <label class="field">
+                    <span>恢复模式</span>
+                    <select id="restore-mode-select" class="select-input">
+                        <option value="as_backup">按备份原样恢复（还原备份时的标题、时间戳与标签）</option>
+                        <option value="clean_title">仅恢复纯净系统标题（剥除所有扩展时间戳与标签）</option>
+                    </select>
+                </label>
+                <div id="restore-stats-grid" class="restore-stats-grid"></div>
+                <div class="field">
+                    <span id="restore-diff-caption">差异预览</span>
+                    <div id="restore-diff-list" class="restore-diff-list"></div>
+                </div>
+                <div class="restore-modal-footer">
+                    <button type="button" id="btn-cancel-restore" class="btn-ghost">取消</button>
+                    <button type="button" id="btn-confirm-restore" class="btn-primary">↩️ 确认一键恢复</button>
                 </div>
             </div>
         </div>

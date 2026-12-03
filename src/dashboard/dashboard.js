@@ -17,8 +17,16 @@
         getTagList,
     } = globalThis.GeminiExt.timestamp;
     const { getChatsMap, getSettings, saveSettings } = globalThis.GeminiExt.storage;
-    const { serializeChat, buildExportFilename, getFormatMeta, renderMarkdownToHtml, markdownToPlainText } =
-        globalThis.GeminiExt.exporter;
+    const {
+        serializeChat,
+        buildExportFilename,
+        getFormatMeta,
+        renderMarkdownToHtml,
+        markdownToPlainText,
+        buildTitleBackupPayload,
+        parseTitleBackupJson,
+        buildTitleRestorePlan,
+    } = globalThis.GeminiExt.exporter;
     const { createZipBytes } = globalThis.GeminiExt.zip;
 
     const state = {
@@ -31,6 +39,7 @@
         selectedIds: new Set(),
         viewingChatId: null,
         modalViewMode: 'auto', // 'auto' | 'source' | 'rendered'
+        pendingBackup: null, // { filename, backup }
         activeBatchJobId: null,
     };
 
@@ -54,6 +63,9 @@
         btnManageTags: document.getElementById('btn-manage-tags'),
         btnHydrateMissing: document.getElementById('btn-hydrate-missing'),
         btnSyncTabs: document.getElementById('btn-sync-tabs'),
+        btnBackupTitles: document.getElementById('btn-backup-titles'),
+        btnRestoreTitles: document.getElementById('btn-restore-titles'),
+        restoreFileInput: document.getElementById('restore-file-input'),
         bulkBar: document.getElementById('bulk-bar'),
         selectedLabel: document.getElementById('selected-label'),
         bulkTagSelect: document.getElementById('bulk-tag-select'),
@@ -92,6 +104,15 @@
         cfgNewTag: document.getElementById('cfg-new-tag'),
         cfgAddTagBtn: document.getElementById('cfg-add-tag-btn'),
         cfgTagList: document.getElementById('cfg-tag-list'),
+        restoreModalBackdrop: document.getElementById('restore-modal-backdrop'),
+        restoreModalMeta: document.getElementById('restore-modal-meta'),
+        restoreModalClose: document.getElementById('restore-modal-close'),
+        restoreModeSelect: document.getElementById('restore-mode-select'),
+        restoreStatsGrid: document.getElementById('restore-stats-grid'),
+        restoreDiffCaption: document.getElementById('restore-diff-caption'),
+        restoreDiffList: document.getElementById('restore-diff-list'),
+        btnCancelRestore: document.getElementById('btn-cancel-restore'),
+        btnConfirmRestore: document.getElementById('btn-confirm-restore'),
         toastBar: document.getElementById('toast-bar'),
     };
 
@@ -1102,6 +1123,190 @@
     }
 
     // =========================================================================
+    // 命名备份与差量恢复（仅恢复备份内的对话，不影响新增对话）
+    // =========================================================================
+
+    async function handleExportTitleBackup() {
+        const tab = await getActiveGeminiTab();
+        if (tab?.id) {
+            showToast('正在同步 Gemini 侧边栏并生成备份…');
+            await syncFromOpenGeminiTabs({ silent: true, fullReconcile: true });
+        }
+        const orderedChats = getFilteredSortedChatsWithoutFilter();
+        if (!orderedChats.length) {
+            showToast('当前没有可备份的对话命名');
+            return;
+        }
+        const payload = buildTitleBackupPayload(orderedChats, state.settings);
+        const now = new Date();
+        const pad = (n) => String(n).padStart(2, '0');
+        const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}`;
+        const filename = `gemini-titles-backup-${stamp}.json`;
+        triggerDownload(
+            new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8' }),
+            filename
+        );
+        showToast(
+            tab?.id
+                ? `已备份 ${payload.count} 条对话命名：${filename}`
+                : `未检测到 Gemini 页面，已按本地索引备份 ${payload.count} 条：${filename}`
+        );
+    }
+
+    function getFilteredSortedChatsWithoutFilter() {
+        const list = [...state.allChats];
+        list.sort((a, b) => {
+            const ao = typeof a.sidebarOrder === 'number' ? a.sidebarOrder : Number.MAX_SAFE_INTEGER;
+            const bo = typeof b.sidebarOrder === 'number' ? b.sidebarOrder : Number.MAX_SAFE_INTEGER;
+            if (ao !== bo) return ao - bo;
+            return (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0);
+        });
+        return list;
+    }
+
+    function renderRestorePreviewModal() {
+        if (!state.pendingBackup) return;
+        const { filename, backup } = state.pendingBackup;
+        const mode = els.restoreModeSelect.value || 'as_backup';
+        const plan = buildTitleRestorePlan(backup.items, state.allChats, {
+            mode,
+            settings: state.settings,
+        });
+
+        const exportedStr = backup.exportedAt ? formatDisplayDate(new Date(backup.exportedAt).getTime()) : '未知时间';
+        els.restoreModalMeta.textContent = `文件：${filename} · 备份时间：${exportedStr} · 备份共 ${plan.totalBackup} 条`;
+
+        const statItems = [
+            { label: '备份总条数', val: plan.totalBackup, accent: false },
+            { label: '待恢复（有差异）', val: plan.changed.length, accent: true },
+            { label: '已一致（跳过）', val: plan.unchanged.length, accent: false },
+            { label: '已删除/未索引（跳过）', val: plan.missing.length, accent: false },
+            { label: '新增对话（不动）', val: plan.untouchedNewCount, accent: false },
+        ];
+        els.restoreStatsGrid.textContent = '';
+        for (const s of statItems) {
+            const card = document.createElement('div');
+            card.className = 'restore-stat-card';
+            const lbl = document.createElement('span');
+            lbl.className = 'restore-stat-label';
+            lbl.textContent = s.label;
+            const val = document.createElement('span');
+            val.className = `restore-stat-val${s.accent ? ' accent' : ''}`;
+            val.textContent = String(s.val);
+            card.append(lbl, val);
+            els.restoreStatsGrid.appendChild(card);
+        }
+
+        els.restoreDiffCaption.textContent =
+            plan.changed.length > 0
+                ? `差异预览（共 ${plan.changed.length} 条待恢复${plan.changed.length > 50 ? '，仅展示前 50 条' : ''}）`
+                : '差异预览';
+
+        els.restoreDiffList.textContent = '';
+        if (plan.changed.length === 0) {
+            const empty = document.createElement('div');
+            empty.style.color = 'var(--muted)';
+            empty.style.fontSize = '12px';
+            empty.textContent = '备份中已存在的对话与当前命名完全一致，无需恢复。';
+            els.restoreDiffList.appendChild(empty);
+        } else {
+            for (const item of plan.changed.slice(0, 50)) {
+                const row = document.createElement('div');
+                row.className = 'restore-diff-row';
+
+                const oldEl = document.createElement('div');
+                oldEl.className = 'restore-diff-old';
+                oldEl.textContent = `当前：${item.currentDisplayTitle || item.currentTitle}`;
+
+                const newEl = document.createElement('div');
+                newEl.className = 'restore-diff-new';
+                const targetTagSuffix =
+                    Array.isArray(item.targetLocalTags) && item.targetLocalTags.length > 0
+                        ? ` [本地标签: ${item.targetLocalTags.join(', ')}]`
+                        : '';
+                const targetTsPrefix = item.targetLocalTimestamp?.text ? `${item.targetLocalTimestamp.text} ` : '';
+                const scopeHint = item.needsGeminiRename ? '（同步改回 Gemini 标题）' : '（仅恢复扩展本地标记）';
+                newEl.textContent = `恢复为：${targetTsPrefix}${item.targetTitle}${targetTagSuffix} ${scopeHint}`;
+
+                row.append(oldEl, newEl);
+                els.restoreDiffList.appendChild(row);
+            }
+        }
+
+        els.btnConfirmRestore.disabled = plan.changed.length === 0;
+        els.btnConfirmRestore.textContent =
+            plan.changed.length > 0 ? `↩️ 确认恢复 (${plan.changed.length})` : '无需恢复';
+    }
+
+    async function handleExecuteRestoreBackup() {
+        if (!state.pendingBackup) return;
+        const mode = els.restoreModeSelect.value || 'as_backup';
+        const plan = buildTitleRestorePlan(state.pendingBackup.backup.items, state.allChats, {
+            mode,
+            settings: state.settings,
+        });
+
+        if (plan.changed.length === 0) {
+            els.restoreModalBackdrop.style.display = 'none';
+            state.pendingBackup = null;
+            showToast('没有需要恢复的差异条目');
+            return;
+        }
+
+        const geminiChanges = plan.changed.filter((c) => c.needsGeminiRename);
+        const localOnlyChanges = plan.changed.filter((c) => !c.needsGeminiRename && c.needsLocalUpdate);
+
+        let activeTab = null;
+        if (geminiChanges.length > 0) {
+            activeTab = await getActiveGeminiTab();
+            if (!activeTab?.id) {
+                showToast('有对话需要恢复 Gemini 侧边栏标题，请先打开一个 https://gemini.google.com/ 页面');
+                return;
+            }
+        }
+
+        els.restoreModalBackdrop.style.display = 'none';
+        state.pendingBackup = null;
+
+        if (localOnlyChanges.length > 0) {
+            const records = localOnlyChanges.map((c) => ({
+                id: c.id,
+                localTimestamp: c.targetLocalTimestamp,
+                localTags: c.targetLocalTags,
+                appliedTags: c.targetAppliedTags,
+                lastRename: null,
+            }));
+            await sendRuntimeMessage({ type: 'UPSERT_CHATS', records });
+
+            const markIds = localOnlyChanges
+                .filter((c) => hasTimestamp(c.targetTitle, state.settings) || Boolean(c.targetLocalTimestamp))
+                .map((c) => c.id);
+            const unmarkIds = localOnlyChanges
+                .filter((c) => !hasTimestamp(c.targetTitle, state.settings) && !c.targetLocalTimestamp)
+                .map((c) => c.id);
+            if (markIds.length > 0) await sendRuntimeMessage({ type: 'MARK_PROCESSED', ids: markIds });
+            if (unmarkIds.length > 0) await sendRuntimeMessage({ type: 'UNMARK_PROCESSED', ids: unmarkIds });
+        }
+
+        if (geminiChanges.length > 0) {
+            await runBatchInGeminiTab({
+                action: 'restore_titles',
+                chatIds: geminiChanges.map((c) => c.id),
+                restoreItems: geminiChanges.map((c) => ({
+                    id: c.id,
+                    title: c.targetTitle,
+                    localTimestamp: c.targetLocalTimestamp,
+                    localTags: c.targetLocalTags,
+                    appliedTags: c.targetAppliedTags,
+                })),
+            });
+        } else {
+            await loadData();
+            showToast(`已恢复 ${localOnlyChanges.length} 条对话命名（新增对话未受影响）`);
+        }
+    }
+
+    // =========================================================================
     // 标签与命名设置弹窗
     // =========================================================================
 
@@ -1436,6 +1641,45 @@
 
         els.btnSyncTabs.addEventListener('click', () => syncFromOpenGeminiTabs({ silent: false, fullReconcile: true }));
 
+        els.btnBackupTitles.addEventListener('click', handleExportTitleBackup);
+        els.btnRestoreTitles.addEventListener('click', () => {
+            els.restoreFileInput.value = '';
+            els.restoreFileInput.click();
+        });
+        els.restoreFileInput.addEventListener('change', async () => {
+            const file = els.restoreFileInput.files?.[0];
+            if (!file) return;
+            try {
+                const text = await file.text();
+                const parsed = parseTitleBackupJson(text);
+                if (!parsed.ok) {
+                    showToast(`无法读取备份：${parsed.error}`);
+                    return;
+                }
+                const tab = await getActiveGeminiTab();
+                if (tab?.id) {
+                    showToast('正在同步当前 Gemini 对话列表以对比差异…');
+                    await syncFromOpenGeminiTabs({ silent: true, fullReconcile: true });
+                }
+                state.pendingBackup = { filename: file.name, backup: parsed.backup };
+                renderRestorePreviewModal();
+                els.restoreModalBackdrop.style.display = 'flex';
+            } catch (err) {
+                showToast(`读取备份文件失败：${err?.message || '未知错误'}`);
+            }
+        });
+        els.restoreModeSelect.addEventListener('change', renderRestorePreviewModal);
+        const closeRestoreModal = () => {
+            els.restoreModalBackdrop.style.display = 'none';
+            state.pendingBackup = null;
+        };
+        els.restoreModalClose.addEventListener('click', closeRestoreModal);
+        els.btnCancelRestore.addEventListener('click', closeRestoreModal);
+        els.restoreModalBackdrop.addEventListener('click', (e) => {
+            if (e.target === els.restoreModalBackdrop) closeRestoreModal();
+        });
+        els.btnConfirmRestore.addEventListener('click', handleExecuteRestoreBackup);
+
         els.btnStopBatch.addEventListener('click', async () => {
             const tab = await getActiveGeminiTab();
             if (tab?.id) {
@@ -1491,7 +1735,9 @@
                           ? '正在移除时间戳'
                           : msg.action === 'set_tag'
                             ? '正在设置标签'
-                            : '正在批量加时间戳';
+                            : msg.action === 'restore_titles'
+                              ? '正在恢复命名备份'
+                              : '正在批量加时间戳';
                 els.batchBanner.style.display = msg.done ? 'none' : 'flex';
                 els.batchBannerText.textContent = `${actionLabel}：${msg.current} / ${msg.total}（成功 ${msg.succeeded || 0}）`;
             }
