@@ -8,6 +8,8 @@
         PROCESSED_IDS: 'gemini_ext_processed_ids_v2',
         CHATS: 'gemini_ext_chats_v2',
         RPC_TEMPLATE: 'gemini_ext_rpc_template_v1',
+        LIST_RPC_TEMPLATE: 'gemini_ext_list_rpc_template_v2',
+        DETAIL_RPC_TEMPLATE: 'gemini_ext_detail_rpc_template_v1',
     };
 
     ns.MESSAGE_CHANNEL = 'GEMINI_EXT_BRIDGE_V2';

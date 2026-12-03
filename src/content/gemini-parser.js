@@ -7,6 +7,7 @@
 
     const CHAT_ID_RE = /^c_[0-9a-fA-F]{8,32}$/;
     const RESPONSE_ID_RE = /^r_[0-9a-fA-F]{8,32}$/;
+    const CANDIDATE_ID_RE = /^rc_[0-9a-fA-F]{6,32}$/;
 
     function safeJsonParse(str) {
         if (typeof str !== 'string') return null;
@@ -290,9 +291,161 @@
         return Array.from(collected.values());
     }
 
+    function collectTextLeaves(node, out = [], depth = 0, maxDepth = 4) {
+        if (depth > maxDepth || node === null || node === undefined) return out;
+        if (typeof node === 'string') {
+            const trimmed = node.trim();
+            if (
+                trimmed &&
+                !CHAT_ID_RE.test(trimmed) &&
+                !RESPONSE_ID_RE.test(trimmed) &&
+                !CANDIDATE_ID_RE.test(trimmed)
+            ) {
+                out.push(node);
+            }
+            return out;
+        }
+        if (Array.isArray(node)) {
+            for (const item of node) {
+                collectTextLeaves(item, out, depth + 1, maxDepth);
+            }
+        }
+        return out;
+    }
+
+    function findFirstCandidateNode(node, depth = 0) {
+        if (depth > 4 || !Array.isArray(node)) return null;
+        if (typeof node[0] === 'string' && CANDIDATE_ID_RE.test(node[0])) {
+            return node;
+        }
+        for (const item of node) {
+            if (Array.isArray(item)) {
+                const found = findFirstCandidateNode(item, depth + 1);
+                if (found) return found;
+            }
+        }
+        return null;
+    }
+
+    function isLikelyTurnNode(node) {
+        if (!Array.isArray(node) || node.length < 3) return false;
+        // 典型 turn 节点在头部含 ["c_...", "r_..."]，或直接包含 rc_ 候选回复
+        const head = node[0];
+        const hasTurnHeader =
+            Array.isArray(head) &&
+            head.some((x) => typeof x === 'string' && RESPONSE_ID_RE.test(x));
+        if (hasTurnHeader) return true;
+        return Boolean(findFirstCandidateNode(node, 0));
+    }
+
+    function extractUserTextFromTurn(turn) {
+        if (!Array.isArray(turn)) return '';
+        const candidates = [];
+        if (Array.isArray(turn[2])) {
+            // 常见结构：turn[2] = [[["用户文本"]], ...]
+            const primary = Array.isArray(turn[2][0]) ? turn[2][0] : turn[2];
+            collectTextLeaves(primary, candidates, 0, 3);
+        }
+        if (candidates.length === 0) {
+            for (let i = 1; i < Math.min(turn.length, 5); i++) {
+                const slot = turn[i];
+                if (!Array.isArray(slot) || findFirstCandidateNode(slot, 0)) continue;
+                collectTextLeaves(slot, candidates, 0, 2);
+                if (candidates.length > 0) break;
+            }
+        }
+        const cleaned = candidates
+            .map((s) => s.trim())
+            .filter((s) => s && !isLikelyNonTitleToken(s));
+        return cleaned.join('\n').trim();
+    }
+
+    /**
+     * 从 hNvQHb 对话详情 RPC 响应中解析按时间正序排列的 Markdown 消息列表。
+     */
+    function extractMessagesFromDetailPayload(payload, chatIdHint = '') {
+        if (!payload || !Array.isArray(payload)) return [];
+
+        let turnNodes = [];
+        const findTurnList = (node, depth = 0) => {
+            if (depth > 3 || !Array.isArray(node) || turnNodes.length > 0) return;
+            const matching = node.filter(isLikelyTurnNode);
+            if (matching.length > 0) {
+                turnNodes = matching;
+                return;
+            }
+            for (const item of node) {
+                if (Array.isArray(item)) {
+                    findTurnList(item, depth + 1);
+                    if (turnNodes.length > 0) return;
+                }
+            }
+        };
+        findTurnList(payload, 0);
+        if (turnNodes.length === 0) return [];
+
+        const parsedTurns = [];
+        const canonicalHint = canonicalChatId(chatIdHint);
+        for (const turn of turnNodes) {
+            const userText = extractUserTextFromTurn(turn);
+            const rcNode = findFirstCandidateNode(turn, 0);
+            let modelText = '';
+            let thinkingText = '';
+
+            if (rcNode) {
+                const rawModelChunks = collectTextLeaves(rcNode[1], [], 0, 3);
+                modelText = rawModelChunks
+                    .map((s) => s.trim())
+                    .filter(Boolean)
+                    .join('\n\n')
+                    .trim();
+
+                if (rcNode.length > 37 && rcNode[37]) {
+                    const rawThinkingChunks = collectTextLeaves(rcNode[37], [], 0, 3);
+                    const candidateThinking = rawThinkingChunks
+                        .map((s) => s.trim())
+                        .filter(Boolean)
+                        .join('\n\n')
+                        .trim();
+                    if (candidateThinking && candidateThinking !== modelText) {
+                        thinkingText = candidateThinking;
+                    }
+                }
+            }
+
+            const tsList = collectTimestampsInShallowNode(turn, 3, canonicalHint ? `c_${canonicalHint}` : '');
+            const ts = tsList.length > 0 ? Math.min(...tsList) : null;
+            if (userText || modelText || thinkingText) {
+                parsedTurns.push({ userText, modelText, thinkingText, ts });
+            }
+        }
+
+        if (parsedTurns.length > 1) {
+            const withTs = parsedTurns.filter((t) => typeof t.ts === 'number');
+            if (withTs.length >= 2 && withTs[0].ts < withTs[withTs.length - 1].ts) {
+                // 已经是正序
+            } else {
+                // Gemini hNvQHb 默认按时间倒序（最新回合在前）返回
+                parsedTurns.reverse();
+            }
+        }
+
+        const messages = [];
+        for (const t of parsedTurns) {
+            if (t.userText) {
+                messages.push({ role: 'user', content: t.userText });
+            }
+            if (t.modelText || t.thinkingText) {
+                messages.push({ role: 'model', content: t.modelText, thinking: t.thinkingText });
+            }
+        }
+        return messages;
+    }
+
     ns.parser = {
         parseBatchExecuteText,
         extractRecordsFromPayload,
         extractFromInlineScripts,
+        extractMessagesFromDetailPayload,
     };
 })(typeof globalThis !== 'undefined' ? globalThis : self);

@@ -116,11 +116,11 @@
         toastBar: document.getElementById('toast-bar'),
     };
 
-    function showToast(text) {
+    function showToast(text, durationMs = 2800) {
         els.toastBar.textContent = text;
         els.toastBar.classList.add('show');
         clearTimeout(showToast._timer);
-        showToast._timer = setTimeout(() => els.toastBar.classList.remove('show'), 2800);
+        showToast._timer = setTimeout(() => els.toastBar.classList.remove('show'), durationMs);
     }
 
     function sendRuntimeMessage(msg) {
@@ -909,18 +909,33 @@
         }
     }
 
-    async function syncFromOpenGeminiTabs({ silent = false, fullReconcile = false } = {}) {
+    async function syncFromOpenGeminiTabs({ silent = false, fullReconcile = false, rpcFullIfReady = false } = {}) {
         const tabs = await chrome.tabs.query({ url: 'https://gemini.google.com/*' });
         if (!tabs.length) {
             if (!silent) showToast('未检测到已打开的 Gemini 标签页');
             return;
         }
-        await Promise.all(
-            tabs.map((t) => sendTabMessage(t.id, { type: 'SYNC_NOW', fullReconcile }))
+        const results = await Promise.all(
+            tabs.map((t) => sendTabMessage(t.id, { type: 'SYNC_NOW', fullReconcile, rpcFullIfReady }))
         );
         await loadData();
         if (!silent) {
-            showToast(`已从 ${tabs.length} 个 Gemini 标签页完成${fullReconcile ? '全量' : ''}同步（含已删除对话清理）`);
+            const usedRpc = results.some((r) => r?.usedRpc);
+            const hasTemplate = results.some((r) => r?.hasListRpcTemplate);
+            const complete = results.every((r) => r?.complete !== false);
+            const stopReason = results.map((r) => r?.stopReason).find(Boolean) || '';
+            const anyHiddenNoRpc = results.some((r) => r?.isHiddenTab && !r?.usedRpc && !r?.hasListRpcTemplate);
+            const count = state.allChats.length;
+            if (fullReconcile && anyHiddenNoRpc && !usedRpc) {
+                showToast(
+                    `当前已同步 ${count} 条：Gemini 标签页在后台休眠，请切到 Gemini 页面点击扩展图标「🔄 同步 Gemini 对话列表」`,
+                    5200
+                );
+            } else {
+                const modeLabel = usedRpc ? 'RPC 分页全量' : hasTemplate ? '全量扫描' : '侧边栏扫描';
+                const extra = !complete && stopReason ? `，提前结束原因：${stopReason}` : '';
+                showToast(`已从 ${tabs.length} 个 Gemini 标签页完成同步：共 ${count} 条（${modeLabel}${extra}）`);
+            }
         }
     }
 
@@ -1755,5 +1770,5 @@
     }
 
     bindEvents();
-    loadData().then(() => syncFromOpenGeminiTabs({ silent: true }));
+    loadData().then(() => syncFromOpenGeminiTabs({ silent: true, rpcFullIfReady: true }));
 })();

@@ -72,19 +72,43 @@
         return markChatsProcessed([rawId]);
     }
 
-    async function getRpcTemplate() {
-        const res = await storageGet([STORAGE_KEYS.RPC_TEMPLATE]);
-        const tpl = res[STORAGE_KEYS.RPC_TEMPLATE];
+    async function getTemplateByKey(storageKey) {
+        const res = await storageGet([storageKey]);
+        const tpl = res[storageKey];
         return tpl && typeof tpl === 'object' && tpl.rpcId ? tpl : null;
     }
 
-    async function saveRpcTemplate(tpl) {
+    async function saveTemplateByKey(storageKey, tpl) {
         if (!tpl || !tpl.rpcId) {
-            await storageSet({ [STORAGE_KEYS.RPC_TEMPLATE]: null });
+            await storageSet({ [storageKey]: null });
             return null;
         }
-        await storageSet({ [STORAGE_KEYS.RPC_TEMPLATE]: tpl });
+        await storageSet({ [storageKey]: tpl });
         return tpl;
+    }
+
+    function getRpcTemplate() {
+        return getTemplateByKey(STORAGE_KEYS.RPC_TEMPLATE);
+    }
+
+    function saveRpcTemplate(tpl) {
+        return saveTemplateByKey(STORAGE_KEYS.RPC_TEMPLATE, tpl);
+    }
+
+    function getListRpcTemplate() {
+        return getTemplateByKey(STORAGE_KEYS.LIST_RPC_TEMPLATE);
+    }
+
+    function saveListRpcTemplate(tpl) {
+        return saveTemplateByKey(STORAGE_KEYS.LIST_RPC_TEMPLATE, tpl);
+    }
+
+    function getDetailRpcTemplate() {
+        return getTemplateByKey(STORAGE_KEYS.DETAIL_RPC_TEMPLATE);
+    }
+
+    function saveDetailRpcTemplate(tpl) {
+        return saveTemplateByKey(STORAGE_KEYS.DETAIL_RPC_TEMPLATE, tpl);
     }
 
     async function unmarkChatProcessed(rawIds) {
@@ -465,6 +489,10 @@
         unmarkChatProcessed,
         getRpcTemplate,
         saveRpcTemplate,
+        getListRpcTemplate,
+        saveListRpcTemplate,
+        getDetailRpcTemplate,
+        saveDetailRpcTemplate,
         getChatsMap,
         upsertChats,
         reconcileChats,

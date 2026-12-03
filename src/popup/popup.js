@@ -267,7 +267,7 @@
         els.btnOpenDashboard.addEventListener('click', async () => {
             const tab = await getActiveGeminiTab();
             if (tab?.id) {
-                await sendTabMessage(tab.id, { type: 'SYNC_NOW' });
+                await sendTabMessage(tab.id, { type: 'SYNC_NOW', rpcFullIfReady: true });
             }
             chrome.runtime.sendMessage({ type: 'OPEN_DASHBOARD' }, () => {
                 window.close();
@@ -490,9 +490,11 @@
                 return;
             }
             setStatus('正在全量同步对话列表…');
-            await sendTabMessage(tab.id, { type: 'SYNC_NOW', fullReconcile: true });
+            const res = await sendTabMessage(tab.id, { type: 'SYNC_NOW', fullReconcile: true });
             await refreshStats();
-            setStatus('已全量同步并清理已删除对话');
+            const countText = typeof res?.count === 'number' ? `（共 ${res.count} 条` : '（';
+            const modeText = res?.usedRpc ? 'RPC 接口全量）' : '侧边栏扫描）';
+            setStatus(`已全量同步${countText}，${modeText}`);
         });
     }
 

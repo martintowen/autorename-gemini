@@ -34,14 +34,27 @@
         getChatsMap,
         getRpcTemplate,
         saveRpcTemplate,
+        getListRpcTemplate,
+        saveListRpcTemplate,
+        getDetailRpcTemplate,
+        saveDetailRpcTemplate,
     } = ns.storage;
-    const { parseBatchExecuteText, extractRecordsFromPayload, extractFromInlineScripts } = ns.parser;
+    const {
+        parseBatchExecuteText,
+        extractRecordsFromPayload,
+        extractFromInlineScripts,
+        extractMessagesFromDetailPayload,
+    } = ns.parser;
 
     const state = {
         settings: { ...ns.DEFAULT_SETTINGS },
         processedIds: new Set(),
         capturedMeta: new Map(), // chatId -> { createdAt, updatedAt, title, timestampSource }
         rpcTemplate: null,
+        listRpcTemplate: null,
+        detailRpcTemplate: null,
+        lastObservedListCursor: null,
+        lastObservedListAt: 0,
         pendingRpcRequests: new Map(),
         rpcSeq: 0,
         consecutiveRpcFailures: 0,
@@ -371,25 +384,80 @@
         return list.length > 0 ? list : [convEl];
     }
 
+    function isScrollableOverflow(style) {
+        return style.overflowY === 'auto' || style.overflowY === 'scroll' || style.overflowY === 'overlay';
+    }
+
     function findSidebarScrollContainer(sidebar) {
         if (!sidebar) return null;
-        const candidates = [
-            sidebar.querySelector(
-                'infinite-scroller, [class*="scroller"], [class*="overflow"], [class*="scroll"], mat-nav-list, .conversations-container'
-            ),
-            sidebar,
-            ...Array.from(sidebar.querySelectorAll('div, nav, ul')),
-        ].filter(Boolean);
-        for (const el of candidates) {
-            const style = window.getComputedStyle(el);
-            if (
-                (style.overflowY === 'auto' || style.overflowY === 'scroll' || style.overflowY === 'overlay') &&
-                el.scrollHeight > el.clientHeight + 40
-            ) {
-                return el;
+
+        // 1. 优先从真实对话列表项向上溯源，兼容 <infinite-scroller> 等任意自定义标签
+        const convItems = getConversationListElements(sidebar, true);
+        let fallbackOverflowEl = null;
+        if (convItems.length > 0) {
+            let cur = convItems[0].parentElement;
+            while (cur && cur !== document.body && cur !== document.documentElement) {
+                const style = window.getComputedStyle(cur);
+                if (isScrollableOverflow(style)) {
+                    if (cur.scrollHeight > cur.clientHeight + 4) {
+                        return cur;
+                    }
+                    if (!fallbackOverflowEl) fallbackOverflowEl = cur;
+                }
+                cur = cur.parentElement;
+            }
+            cur = convItems[0].parentElement;
+            while (cur && cur !== document.body && cur !== document.documentElement) {
+                if (cur.scrollHeight > cur.clientHeight + 4 && cur.clientHeight > 120) {
+                    return cur;
+                }
+                cur = cur.parentElement;
             }
         }
-        return null;
+
+        // 2. 扫描侧边栏内部所有节点（不限 div/nav/ul）
+        const candidates = [
+            ...Array.from(
+                sidebar.querySelectorAll(
+                    'infinite-scroller, [class*="scroller"], [class*="overflow"], [class*="scroll"], mat-nav-list, .conversations-container'
+                )
+            ),
+            sidebar,
+            ...Array.from(sidebar.querySelectorAll('*')),
+        ].filter(Boolean);
+
+        const seen = new Set();
+        for (const el of candidates) {
+            if (seen.has(el)) continue;
+            seen.add(el);
+            const style = window.getComputedStyle(el);
+            if (isScrollableOverflow(style) && el.scrollHeight > el.clientHeight + 4) {
+                return el;
+            }
+            if (!fallbackOverflowEl && isScrollableOverflow(style)) {
+                fallbackOverflowEl = el;
+            }
+        }
+        return fallbackOverflowEl;
+    }
+
+    function dispatchScrollEvents(scroller, targetEl = null) {
+        if (scroller) {
+            try {
+                scroller.dispatchEvent(new Event('scroll', { bubbles: true }));
+                scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: 360, bubbles: true, cancelable: true }));
+            } catch {
+                // ignore
+            }
+        }
+        if (targetEl) {
+            try {
+                targetEl.scrollIntoView({ block: 'end' });
+                targetEl.dispatchEvent(new WheelEvent('wheel', { deltaY: 360, bubbles: true, cancelable: true }));
+            } catch {
+                // ignore
+            }
+        }
     }
 
     // =========================================================================
@@ -747,9 +815,268 @@
         return false;
     }
 
-    async function collectAllSidebarEntriesForReconcile() {
+    function mergeCollectedEntry(collected, rec, orderRef) {
+        const id = canonicalChatId(rec?.id);
+        if (!id) return false;
+        const prev = collected.get(id);
+        const rawTitle = typeof rec.title === 'string' ? rec.title.trim() : '';
+        const validTitle = rawTitle && !PLACEHOLDER_TITLES.has(rawTitle.toLowerCase()) ? rawTitle : '';
+
+        if (!prev) {
+            collected.set(id, {
+                id,
+                title: validTitle || rawTitle,
+                titleSource: rec.titleSource || 'dom',
+                createdAt: rec.createdAt || null,
+                updatedAt: rec.updatedAt || null,
+                timestampSource: rec.timestampSource || null,
+                order: orderRef.seq++,
+            });
+            return true;
+        }
+
+        if (validTitle && (!prev.title || PLACEHOLDER_TITLES.has(prev.title.toLowerCase()))) {
+            prev.title = validTitle;
+            if (rec.titleSource) prev.titleSource = rec.titleSource;
+        }
+        if (rec.createdAt) {
+            prev.createdAt = prev.createdAt ? Math.min(prev.createdAt, rec.createdAt) : rec.createdAt;
+        }
+        if (rec.updatedAt) {
+            prev.updatedAt = prev.updatedAt ? Math.max(prev.updatedAt, rec.updatedAt) : rec.updatedAt;
+        }
+        if (rec.timestampSource && (!prev.timestampSource || prev.timestampSource === 'observed')) {
+            prev.timestampSource = rec.timestampSource;
+        }
+        return false;
+    }
+
+    async function waitForSidebarLazyGrowth(scroller, sidebar, prevHeight, maxWaitMs = 3200, earlyStopFn = null) {
+        const deadline = Date.now() + maxWaitMs;
+        let quietSince = 0;
+        while (Date.now() < deadline) {
+            if (earlyStopFn && earlyStopFn()) return { grew: false, earlyStopped: true };
+            if (scroller.scrollHeight > prevHeight + 4) return { grew: true, earlyStopped: false };
+            const loading = isSidebarLoading(sidebar);
+            if (loading) {
+                quietSince = 0;
+            } else {
+                if (!quietSince) quietSince = Date.now();
+                if (Date.now() - quietSince >= 1800) {
+                    return { grew: scroller.scrollHeight > prevHeight + 4, earlyStopped: false };
+                }
+            }
+            await sleep(140);
+        }
+        return { grew: scroller.scrollHeight > prevHeight + 4, earlyStopped: false };
+    }
+
+    async function execListPageWithRetry(cursor = null) {
+        const RETRY_DELAYS = [450, 1000];
+        let res = await execListPageRpcOnPage(cursor, 12000);
+        for (let attempt = 0; attempt < RETRY_DELAYS.length && !res?.ok; attempt++) {
+            if (
+                res?.reason !== 'rate_limited' &&
+                res?.reason !== 'network_error' &&
+                res?.reason !== 'timeout'
+            ) {
+                break;
+            }
+            await sleep(RETRY_DELAYS[attempt]);
+            res = await execListPageRpcOnPage(cursor, 12000);
+        }
+        return res;
+    }
+
+    async function collectAllChatsViaRpc({ startCursor = null, initialEntries = [], showProgress = false } = {}) {
+        const collected = new Map();
+        const orderRef = { seq: 0 };
+        for (const item of initialEntries) {
+            mergeCollectedEntry(collected, item, orderRef);
+        }
+
+        const seenCursors = new Set();
+        let cursor = startCursor;
+        let complete = false;
+        let stopReason = 'unknown';
+        let pagesFetched = 0;
+        let consecutiveZeroNew = 0;
+        const MAX_RPC_PAGES = 300;
+
+        for (let page = 0; page < MAX_RPC_PAGES; page++) {
+            const res = await execListPageWithRetry(cursor);
+            if (!res?.ok) {
+                stopReason = res?.reason || 'rpc_failed';
+                if (page === 0 && !startCursor) {
+                    if (
+                        state.listRpcTemplate &&
+                        (res?.reason === 'rpc_error' ||
+                            res?.reason === 'unexpected_response' ||
+                            res?.reason === 'bad_template')
+                    ) {
+                        state.listRpcTemplate = null;
+                        saveListRpcTemplate(null);
+                    }
+                    return {
+                        ok: false,
+                        reason: stopReason,
+                        entries: [],
+                        complete: false,
+                        pagesFetched,
+                        stopReason,
+                    };
+                }
+                return {
+                    ok: true,
+                    entries: Array.from(collected.values()),
+                    complete: false,
+                    usedRpc: true,
+                    pagesFetched,
+                    stopReason,
+                };
+            }
+
+            pagesFetched++;
+            const envelopes = parseBatchExecuteText(res.text);
+            const pageRecords = [];
+            for (const env of envelopes) {
+                const recs = extractRecordsFromPayload(env.data, '', 'api');
+                if (recs.length > 0) pageRecords.push(...recs);
+            }
+
+            if (pageRecords.length > 0) {
+                cacheCapturedMeta(pageRecords);
+            }
+
+            let newCount = 0;
+            for (const rec of pageRecords) {
+                if (mergeCollectedEntry(collected, rec, orderRef)) {
+                    newCount++;
+                }
+            }
+
+            if (newCount === 0 && page > 0) {
+                consecutiveZeroNew++;
+            } else {
+                consecutiveZeroNew = 0;
+            }
+
+            if (showProgress && page >= 1 && page % 2 === 0) {
+                showToast(`正在同步全部对话：已读取 ${collected.size} 条…`, 'info', 1800);
+            }
+
+            const candidates = Array.isArray(res.cursorCandidates) && res.cursorCandidates.length > 0
+                ? res.cursorCandidates
+                : res.nextCursor
+                  ? [res.nextCursor]
+                  : [];
+
+            if (candidates.length === 0) {
+                complete = true;
+                stopReason = 'no_cursor';
+                break;
+            }
+
+            const nextCursor = candidates.find((c) => !seenCursors.has(c)) || null;
+            if (!nextCursor) {
+                complete = false;
+                stopReason = 'seen_cursor';
+                break;
+            }
+            if (consecutiveZeroNew >= 3 || (page > 0 && pageRecords.length === 0)) {
+                complete = false;
+                stopReason = pageRecords.length === 0 ? 'empty_page' : 'consecutive_zero_new';
+                break;
+            }
+
+            seenCursors.add(nextCursor);
+            cursor = nextCursor;
+            await sleep(40);
+        }
+
+        if (pagesFetched >= MAX_RPC_PAGES && stopReason === 'unknown') {
+            stopReason = 'max_pages';
+        }
+
+        return {
+            ok: true,
+            entries: Array.from(collected.values()),
+            complete,
+            usedRpc: true,
+            pagesFetched,
+            stopReason,
+        };
+    }
+
+    function collectSidebarDomEntries(sidebar, collected, orderRef) {
+        const items = getConversationListElements(sidebar, true);
+        for (const el of items) {
+            const id = getElementChatId(el);
+            if (!id) continue;
+            let title = extractCleanTitle(el);
+            const opt = state.optimisticTitles.get(id);
+            if (opt && Date.now() < opt.expiresAt && title !== opt.title) {
+                title = opt.title;
+            }
+            const captured = state.capturedMeta.get(id);
+            mergeCollectedEntry(
+                collected,
+                {
+                    id,
+                    title,
+                    titleSource: 'dom',
+                    createdAt: captured?.createdAt || null,
+                    updatedAt: captured?.updatedAt || null,
+                    timestampSource: captured?.timestampSource || null,
+                },
+                orderRef
+            );
+        }
+        return items;
+    }
+
+    async function collectAllSidebarEntriesForReconcile({ allowDomScroll = true, showProgress = true } = {}) {
         const sidebar = getSidebarRoot();
-        if (!sidebar) return { entries: [], verified: false };
+        const existingScroller = findSidebarScrollContainer(sidebar);
+        const isAtTop = Boolean(sidebar && (!existingScroller || existingScroller.scrollTop <= 4));
+
+        // 若当前处于侧边栏顶部，先读取顶部可见项（含置顶对话），确保顶部排序与官方一致
+        const topDomCollected = new Map();
+        if (isAtTop) {
+            collectSidebarDomEntries(sidebar, topDomCollected, { seq: 0 });
+        }
+
+        // 优先走分页 RPC（已学习模板或内置 MaZiqc）极速拉取全部历史对话
+        const rpcRes = await collectAllChatsViaRpc({ showProgress });
+        if (rpcRes.ok && rpcRes.entries.length > 0) {
+            const merged = new Map();
+            const orderRef = { seq: 0 };
+            if (isAtTop) {
+                for (const item of topDomCollected.values()) {
+                    mergeCollectedEntry(merged, item, orderRef);
+                }
+            }
+            for (const item of rpcRes.entries) {
+                mergeCollectedEntry(merged, item, orderRef);
+            }
+            log('已通过分页 RPC 完成全量对话读取:', {
+                count: merged.size,
+                complete: rpcRes.complete,
+                pagesFetched: rpcRes.pagesFetched,
+                stopReason: rpcRes.stopReason,
+            });
+            return {
+                entries: Array.from(merged.values()),
+                verified: rpcRes.complete,
+                usedRpc: true,
+                pagesFetched: rpcRes.pagesFetched,
+                stopReason: rpcRes.stopReason,
+            };
+        }
+
+        if (!allowDomScroll || !sidebar) {
+            return { entries: [], verified: false };
+        }
 
         let didExpand = false;
         if (!isSidebarExpanded(sidebar)) {
@@ -762,116 +1089,212 @@
             return { entries: [], verified: false };
         }
 
-        const collected = new Map(); // id -> { id, title, order }
-        let orderSeq = 0;
-
-        const collectVisible = () => {
-            const items = getConversationListElements(activeSidebar, true);
-            for (const el of items) {
-                const id = getElementChatId(el);
-                if (!id) continue;
-                let title = extractCleanTitle(el);
-                const opt = state.optimisticTitles.get(id);
-                if (opt && Date.now() < opt.expiresAt && title !== opt.title) {
-                    title = opt.title;
-                }
-                if (!collected.has(id)) {
-                    collected.set(id, { id, title, order: orderSeq++ });
-                } else if (title && !PLACEHOLDER_TITLES.has(title.toLowerCase())) {
-                    collected.get(id).title = title;
+        const collected = new Map();
+        const orderRef = { seq: 0 };
+        const restoreSidebar = () => {
+            if (didExpand) {
+                for (const sel of SELECTORS.sidebarToggle) {
+                    const btn = document.querySelector(sel);
+                    if (btn && isElementVisible(btn)) {
+                        btn.click();
+                        break;
+                    }
                 }
             }
         };
 
         const scroller = findSidebarScrollContainer(activeSidebar);
         if (!scroller) {
-            collectVisible();
-        } else {
-            const origTop = scroller.scrollTop;
-            scroller.scrollTop = 0;
-            await sleep(120);
-            collectVisible();
+            if (isSidebarLoading(activeSidebar)) {
+                await waitForCondition(() => !isSidebarLoading(activeSidebar), 1800, 100);
+            }
+            collectSidebarDomEntries(activeSidebar, collected, orderRef);
+            restoreSidebar();
+            const sidebarText = activeSidebar.textContent || '';
+            const hasSidebarChrome =
+                collected.size > 0 || sidebarText.includes('发起新对话') || /new chat/i.test(sidebarText);
+            return {
+                entries: Array.from(collected.values()),
+                verified: hasSidebarChrome && !isSidebarLoading(activeSidebar),
+            };
+        }
 
-            let stagnantAtBottom = 0;
-            for (let step = 0; step < 45; step++) {
-                const prevHeight = scroller.scrollHeight;
-                const prevTop = scroller.scrollTop;
-                const stepSize = Math.max(240, Math.floor(scroller.clientHeight * 0.8));
-                scroller.scrollTop = Math.min(scroller.scrollHeight, scroller.scrollTop + stepSize);
-                await sleep(180);
-                collectVisible();
+        const origTop = scroller.scrollTop;
+        const observedBefore = state.lastObservedListAt;
+        scroller.scrollTop = 0;
+        await sleep(120);
+        collectSidebarDomEntries(activeSidebar, collected, orderRef);
 
-                const atBottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 4;
-                if (atBottom) {
-                    // 等待懒加载分页可能触发的 scrollHeight 增长
-                    await sleep(260);
-                    collectVisible();
-                    if (scroller.scrollHeight <= prevHeight + 4) {
-                        stagnantAtBottom++;
-                        if (stagnantAtBottom >= 2) break;
-                    } else {
-                        stagnantAtBottom = 0;
+        const hasNewListObservation = () =>
+            Boolean(state.listRpcTemplate?.rpcId) && state.lastObservedListAt > observedBefore;
+
+        const handoffToRpcIfReady = async () => {
+            if (!hasNewListObservation()) return null;
+            collectSidebarDomEntries(activeSidebar, collected, orderRef);
+            if (state.lastObservedListCursor) {
+                const rpcRes = await collectAllChatsViaRpc({
+                    startCursor: state.lastObservedListCursor,
+                    initialEntries: Array.from(collected.values()),
+                    showProgress,
+                });
+                if (rpcRes.ok) {
+                    scroller.scrollTop = origTop;
+                    restoreSidebar();
+                    log('首次唤醒懒加载后切换 RPC 拉取全部对话:', {
+                        count: rpcRes.entries.length,
+                        complete: rpcRes.complete,
+                    });
+                    return { entries: rpcRes.entries, verified: rpcRes.complete, usedRpc: true };
+                }
+            } else {
+                // 此次懒加载已是最后一页（nextCursor 为空），等待 DOM 渲染完毕后收尾
+                await sleep(140);
+                collectSidebarDomEntries(activeSidebar, collected, orderRef);
+                scroller.scrollTop = origTop;
+                restoreSidebar();
+                return {
+                    entries: Array.from(collected.values()),
+                    verified: !isSidebarLoading(activeSidebar),
+                    usedRpc: true,
+                };
+            }
+            return null;
+        };
+
+        let reachedRealBottom = false;
+        const MAX_SCROLL_STEPS = 250;
+        for (let step = 0; step < MAX_SCROLL_STEPS; step++) {
+            const handoff = await handoffToRpcIfReady();
+            if (handoff) return handoff;
+
+            const prevHeight = scroller.scrollHeight;
+            const prevTop = scroller.scrollTop;
+            const stepSize = Math.max(240, Math.floor(scroller.clientHeight * 0.8));
+            scroller.scrollTop = Math.min(scroller.scrollHeight, scroller.scrollTop + stepSize);
+            dispatchScrollEvents(scroller);
+            await sleep(180);
+            const items = collectSidebarDomEntries(activeSidebar, collected, orderRef);
+
+            const handoffAfterStep = await handoffToRpcIfReady();
+            if (handoffAfterStep) return handoffAfterStep;
+
+            const atBottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 4;
+            if (atBottom) {
+                const lastItem = items[items.length - 1];
+                dispatchScrollEvents(scroller, lastItem);
+                const waitRes = await waitForSidebarLazyGrowth(
+                    scroller,
+                    activeSidebar,
+                    prevHeight,
+                    3200,
+                    hasNewListObservation
+                );
+                collectSidebarDomEntries(activeSidebar, collected, orderRef);
+                if (waitRes.earlyStopped) {
+                    const handoffAfterWait = await handoffToRpcIfReady();
+                    if (handoffAfterWait) return handoffAfterWait;
+                }
+                if (!waitRes.grew && !isSidebarLoading(activeSidebar)) {
+                    reachedRealBottom = true;
+                    break;
+                }
+            } else if (scroller.scrollTop === prevTop) {
+                const lastItem = items[items.length - 1];
+                dispatchScrollEvents(scroller, lastItem);
+                const waitRes = await waitForSidebarLazyGrowth(
+                    scroller,
+                    activeSidebar,
+                    prevHeight,
+                    2200,
+                    hasNewListObservation
+                );
+                if (waitRes.earlyStopped) {
+                    const handoffAfterWait = await handoffToRpcIfReady();
+                    if (handoffAfterWait) return handoffAfterWait;
+                }
+                if (!waitRes.grew) {
+                    if (!isSidebarLoading(activeSidebar)) {
+                        reachedRealBottom = true;
                     }
-                } else if (scroller.scrollTop === prevTop) {
-                    break;
-                }
-            }
-            scroller.scrollTop = origTop;
-        }
-
-        if (didExpand) {
-            for (const sel of SELECTORS.sidebarToggle) {
-                const btn = document.querySelector(sel);
-                if (btn && isElementVisible(btn)) {
-                    btn.click();
                     break;
                 }
             }
         }
+        scroller.scrollTop = origTop;
+        restoreSidebar();
 
         const sidebarText = activeSidebar.textContent || '';
         const hasSidebarChrome =
             collected.size > 0 || sidebarText.includes('发起新对话') || /new chat/i.test(sidebarText);
         return {
             entries: Array.from(collected.values()),
-            verified: hasSidebarChrome && !isSidebarLoading(activeSidebar),
+            verified: hasSidebarChrome && reachedRealBottom && !isSidebarLoading(activeSidebar),
+            usedRpc: false,
         };
     }
 
-    async function syncVisibleChatsToStorage({ forceMessages = false, fullReconcile = false } = {}) {
+    async function syncVisibleChatsToStorage({ forceMessages = false, fullReconcile = false, rpcFullIfReady = false } = {}) {
         const recordsById = new Map();
         const liveIds = [];
         let topOrderedIds = null;
         let canPruneMissing = false;
+        let syncUsedRpc = false;
+        let syncComplete = false;
+        let syncStopReason = '';
+        let syncPagesFetched = 0;
         const syncTs = Date.now();
 
-        if (fullReconcile) {
-            const { entries, verified } = await collectAllSidebarEntriesForReconcile();
+        const useSilentRpcFull = !fullReconcile && rpcFullIfReady;
+        let fullEntries = null;
+
+        if (fullReconcile || useSilentRpcFull) {
+            const fullRes = await collectAllSidebarEntriesForReconcile({
+                allowDomScroll: fullReconcile,
+                showProgress: fullReconcile,
+            });
+            if (fullReconcile || fullRes.entries.length > 0) {
+                fullEntries = fullRes.entries;
+                syncUsedRpc = Boolean(fullRes.usedRpc);
+                syncComplete = Boolean(fullRes.verified);
+                syncStopReason = fullRes.stopReason || '';
+                syncPagesFetched = fullRes.pagesFetched || 0;
+                canPruneMissing = Boolean(fullRes.verified);
+            }
+        }
+
+        if (fullEntries) {
             const orderedIds = [];
-            for (const entry of entries) {
+            for (const entry of fullEntries) {
                 liveIds.push(entry.id);
                 orderedIds.push(entry.id);
                 if (!entry.title || PLACEHOLDER_TITLES.has(entry.title.toLowerCase())) continue;
                 const captured = state.capturedMeta.get(entry.id);
                 const titleParsedTs = parseTimestampFromTitle(entry.title);
-                const createdAt = captured?.createdAt || titleParsedTs || null;
-                const updatedAt = captured?.updatedAt || null;
+                const createdAt = entry.createdAt || captured?.createdAt || titleParsedTs || null;
+                const updatedAt = entry.updatedAt || captured?.updatedAt || null;
+                const tsSource =
+                    entry.createdAt && entry.timestampSource
+                        ? entry.timestampSource
+                        : captured?.createdAt
+                          ? captured.timestampSource
+                          : titleParsedTs
+                            ? 'title'
+                            : 'observed';
                 recordsById.set(entry.id, {
                     id: entry.id,
                     title: entry.title,
-                    titleSource: 'dom',
+                    titleSource: entry.titleSource || 'dom',
                     sidebarOrder: entry.order,
                     sidebarSyncedAt: syncTs,
                     url: `${location.origin}/app/${entry.id}`,
                     createdAt,
                     updatedAt,
-                    timestampSource: captured?.createdAt ? captured.timestampSource : titleParsedTs ? 'title' : 'observed',
+                    timestampSource: tsSource,
                 });
             }
             if (orderedIds.length > 0) {
                 topOrderedIds = orderedIds;
             }
-            canPruneMissing = verified;
         } else {
             const sidebar = getSidebarRoot();
             const scroller = findSidebarScrollContainer(sidebar);
@@ -989,6 +1412,15 @@
                 topOrderedIds,
             });
         }
+        return {
+            count: records.length,
+            usedRpc: syncUsedRpc,
+            complete: syncComplete,
+            stopReason: syncStopReason,
+            pagesFetched: syncPagesFetched,
+            hasListRpcTemplate: Boolean(state.listRpcTemplate?.rpcId),
+            isHiddenTab: Boolean(document.hidden),
+        };
     }
 
     function scheduleSync(delayMs = 700) {
@@ -1024,10 +1456,7 @@
         }
     }
 
-    function execRpcRenameOnPage(chatId, newTitle, timeoutMs = 8000) {
-        if (!state.rpcTemplate?.rpcId) {
-            return Promise.resolve({ ok: false, reason: 'bad_template', shouldFallback: true });
-        }
+    function callPageBridgeRpc(requestType, payload = {}, timeoutMs = 8000) {
         const requestId = `rpc_${++state.rpcSeq}_${Date.now()}`;
         return new Promise((resolve) => {
             const timer = setTimeout(() => {
@@ -1042,13 +1471,91 @@
                 },
             });
 
-            postPageBridge('EXEC_RENAME_RPC', {
-                requestId,
+            postPageBridge(requestType, { requestId, ...payload });
+        });
+    }
+
+    function execRpcRenameOnPage(chatId, newTitle, timeoutMs = 8000) {
+        if (!state.rpcTemplate?.rpcId) {
+            return Promise.resolve({ ok: false, reason: 'bad_template', shouldFallback: true });
+        }
+        return callPageBridgeRpc(
+            'EXEC_RENAME_RPC',
+            {
                 chatId: canonicalChatId(chatId),
                 newTitle,
                 template: state.rpcTemplate,
-            });
-        });
+            },
+            timeoutMs
+        );
+    }
+
+    function execListPageRpcOnPage(cursor = null, timeoutMs = 12000) {
+        return callPageBridgeRpc(
+            'EXEC_LIST_PAGE_RPC',
+            {
+                cursor: cursor || null,
+                template: state.listRpcTemplate || null,
+            },
+            timeoutMs
+        );
+    }
+
+    function execChatDetailRpcOnPage(chatId, timeoutMs = 10000) {
+        const id = canonicalChatId(chatId);
+        if (!id) return Promise.resolve({ ok: false, reason: 'no_chat_id' });
+        return callPageBridgeRpc(
+            'EXEC_CHAT_DETAIL_RPC',
+            {
+                chatId: id,
+                template: state.detailRpcTemplate || null,
+            },
+            timeoutMs
+        );
+    }
+
+    function shouldUpgradeListRpcTemplate(prev, next) {
+        if (!next?.rpcId) return false;
+        if (!prev?.rpcId || prev.rpcId !== next.rpcId) return true;
+        if (prev.confidence !== 'exact' && next.confidence === 'exact') return true;
+        if (!prev.responseCursorPath && next.responseCursorPath) return true;
+        if (!prev.page1Inner && next.page1Inner) return true;
+        return false;
+    }
+
+    function applyLearnedListTemplate(tpl) {
+        if (!tpl?.rpcId) return;
+        const merged = {
+            ...tpl,
+            page1Inner: tpl.page1Inner || (state.listRpcTemplate?.rpcId === tpl.rpcId ? state.listRpcTemplate.page1Inner : null),
+            responseCursorPath:
+                tpl.responseCursorPath ||
+                (state.listRpcTemplate?.rpcId === tpl.rpcId ? state.listRpcTemplate.responseCursorPath : null),
+        };
+        if (shouldUpgradeListRpcTemplate(state.listRpcTemplate, merged)) {
+            state.listRpcTemplate = merged;
+            saveListRpcTemplate(merged);
+            log('已学习并缓存列表分页 RPC 模板:', merged.rpcId, merged.confidence);
+        }
+    }
+
+    function ingestBatchPayloadText(text, currentChatId = '') {
+        const envelopes = parseBatchExecuteText(text);
+        const extracted = [];
+
+        for (const env of envelopes) {
+            const records = extractRecordsFromPayload(env.data, currentChatId);
+            if (records.length > 0) {
+                extracted.push(...records);
+            }
+        }
+
+        if (extracted.length > 0) {
+            cacheCapturedMeta(extracted);
+            log('从网络响应提取到真实时间戳记录:', extracted.length);
+            sendRuntimeMessage({ type: 'UPSERT_CHATS', records: extracted });
+        }
+        return envelopes.length > 0;
     }
 
     function bindNetworkBridge() {
@@ -1064,7 +1571,52 @@
                 return;
             }
 
-            if (data.type === 'EXEC_RENAME_RPC_RESULT' && data.requestId) {
+            if (data.type === 'LEARNED_LIST_RPC' && data.template?.rpcId) {
+                applyLearnedListTemplate(data.template);
+                if (data.nextCursor !== undefined) {
+                    state.lastObservedListCursor = data.nextCursor || null;
+                    state.lastObservedListAt = Date.now();
+                }
+                return;
+            }
+
+            if (data.type === 'LEARNED_DETAIL_RPC' && data.template?.rpcId) {
+                state.detailRpcTemplate = data.template;
+                saveDetailRpcTemplate(data.template);
+                log('已学习并缓存对话详情 RPC 模板:', data.template.rpcId);
+                return;
+            }
+
+            if (data.type === 'LIST_RPC_PAGE_OBSERVED') {
+                state.lastObservedListCursor = data.nextCursor || null;
+                state.lastObservedListAt = data.capturedAt || Date.now();
+                return;
+            }
+
+            if (data.type === 'PAGE_LIST_STATE') {
+                if (data.template?.rpcId) {
+                    applyLearnedListTemplate(data.template);
+                }
+                if (data.detailTemplate?.rpcId && !state.detailRpcTemplate?.rpcId) {
+                    state.detailRpcTemplate = data.detailTemplate;
+                    saveDetailRpcTemplate(data.detailTemplate);
+                }
+                if (data.lastObserved) {
+                    state.lastObservedListCursor = data.lastObserved.nextCursor || null;
+                    state.lastObservedListAt = data.lastObserved.capturedAt || Date.now();
+                    if (data.lastObserved.text) {
+                        ingestBatchPayloadText(data.lastObserved.text, extractChatId(location.pathname) || '');
+                    }
+                }
+                return;
+            }
+
+            if (
+                (data.type === 'EXEC_RENAME_RPC_RESULT' ||
+                    data.type === 'EXEC_LIST_PAGE_RPC_RESULT' ||
+                    data.type === 'EXEC_CHAT_DETAIL_RPC_RESULT') &&
+                data.requestId
+            ) {
                 const pending = state.pendingRpcRequests.get(data.requestId);
                 if (pending) {
                     state.pendingRpcRequests.delete(data.requestId);
@@ -1076,22 +1628,8 @@
             if (data.type !== 'NETWORK_PAYLOAD') return;
 
             const currentChatId = extractChatId(location.pathname) || '';
-            const envelopes = parseBatchExecuteText(data.text);
-            const extracted = [];
-
-            for (const env of envelopes) {
-                const records = extractRecordsFromPayload(env.data, currentChatId);
-                if (records.length > 0) {
-                    extracted.push(...records);
-                }
-            }
-
-            if (extracted.length > 0) {
-                cacheCapturedMeta(extracted);
-                log('从网络响应提取到真实时间戳记录:', extracted.length);
-                sendRuntimeMessage({ type: 'UPSERT_CHATS', records: extracted });
-            }
-            if (currentChatId && envelopes.length > 0) {
+            const hasEnvelopes = ingestBatchPayloadText(data.text, currentChatId);
+            if (currentChatId && hasEnvelopes) {
                 scheduleSync(600);
             }
         });
@@ -1131,7 +1669,7 @@
         return null;
     }
 
-    async function findConversationWithScroll(chatId, maxScrollSteps = 32) {
+    async function findConversationWithScroll(chatId, maxScrollSteps = 150) {
         const sidebar = getSidebarRoot();
         if (!sidebar) return null;
         let el = findConversationByChatId(sidebar, chatId);
@@ -1146,23 +1684,19 @@
         el = findConversationByChatId(sidebar, chatId);
         if (el) return el;
 
-        let stagnantAtBottom = 0;
         for (let step = 0; step < maxScrollSteps; step++) {
             const prevHeight = scroller.scrollHeight;
             scroller.scrollTop += Math.max(260, Math.floor(scroller.clientHeight * 0.8));
-            await sleep(220);
+            dispatchScrollEvents(scroller);
+            await sleep(200);
             el = findConversationByChatId(sidebar, chatId);
             if (el) return el;
             if (scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 4) {
-                await sleep(240);
+                dispatchScrollEvents(scroller, el);
+                const waitRes = await waitForSidebarLazyGrowth(scroller, sidebar, prevHeight, 2000);
                 el = findConversationByChatId(sidebar, chatId);
                 if (el) return el;
-                if (scroller.scrollHeight <= prevHeight + 4) {
-                    stagnantAtBottom++;
-                    if (stagnantAtBottom >= 2) break;
-                } else {
-                    stagnantAtBottom = 0;
-                }
+                if (!waitRes.grew && !isSidebarLoading(sidebar)) break;
             }
         }
         scroller.scrollTop = origTop;
@@ -1414,7 +1948,7 @@
         return map;
     }
 
-    async function collectMissingSidebarElements(sidebarMap, targetIds, maxScrollSteps = 35) {
+    async function collectMissingSidebarElements(sidebarMap, targetIds, maxScrollSteps = 150) {
         const missing = new Set(targetIds.filter((id) => !sidebarMap.has(id)));
         if (missing.size === 0) return sidebarMap;
 
@@ -1422,22 +1956,7 @@
         const scroller = findSidebarScrollContainer(sidebar);
         if (!scroller) return sidebarMap;
 
-        const origTop = scroller.scrollTop;
-        scroller.scrollTop = 0;
-        await sleep(100);
-        for (const el of getConversationListElements(sidebar, true)) {
-            const id = getElementChatId(el);
-            if (id && (!sidebarMap.has(id) || !sidebarMap.get(id)?.isConnected)) {
-                sidebarMap.set(id, el);
-                missing.delete(id);
-            }
-        }
-
-        let stagnantAtBottom = 0;
-        for (let step = 0; step < maxScrollSteps && missing.size > 0; step++) {
-            const prevHeight = scroller.scrollHeight;
-            scroller.scrollTop += Math.max(260, Math.floor(scroller.clientHeight * 0.85));
-            await sleep(180);
+        const collectStep = () => {
             for (const el of getConversationListElements(sidebar, true)) {
                 const id = getElementChatId(el);
                 if (id && (!sidebarMap.has(id) || !sidebarMap.get(id)?.isConnected)) {
@@ -1445,21 +1964,25 @@
                     missing.delete(id);
                 }
             }
+        };
+
+        const origTop = scroller.scrollTop;
+        scroller.scrollTop = 0;
+        await sleep(100);
+        collectStep();
+
+        for (let step = 0; step < maxScrollSteps && missing.size > 0; step++) {
+            const prevHeight = scroller.scrollHeight;
+            scroller.scrollTop += Math.max(260, Math.floor(scroller.clientHeight * 0.85));
+            dispatchScrollEvents(scroller);
+            await sleep(160);
+            collectStep();
+            if (missing.size === 0) break;
             if (scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 4) {
-                await sleep(240);
-                for (const el of getConversationListElements(sidebar, true)) {
-                    const id = getElementChatId(el);
-                    if (id && (!sidebarMap.has(id) || !sidebarMap.get(id)?.isConnected)) {
-                        sidebarMap.set(id, el);
-                        missing.delete(id);
-                    }
-                }
-                if (scroller.scrollHeight <= prevHeight + 4) {
-                    stagnantAtBottom++;
-                    if (stagnantAtBottom >= 2) break;
-                } else {
-                    stagnantAtBottom = 0;
-                }
+                dispatchScrollEvents(scroller);
+                const waitRes = await waitForSidebarLazyGrowth(scroller, sidebar, prevHeight, 2000);
+                collectStep();
+                if (!waitRes.grew && !isSidebarLoading(sidebar)) break;
             }
         }
         if (missing.size > 0) {
@@ -2102,103 +2625,193 @@
         const total = chatIds.length;
         let succeeded = 0;
         let failed = 0;
-        const originalPath = location.pathname;
+        let completed = 0;
+        const domFallbackIds = [];
 
-        await ensureSidebarExpanded();
-        const sidebarMap = buildSidebarElementsMap();
-        await collectMissingSidebarElements(sidebarMap, chatIds, 45);
+        // 阶段 1：优先通过 hNvQHb 对话详情 RPC 并发直拉正文（无需逐个点开跳转页面）
+        const DETAIL_CONCURRENCY = 4;
+        let nextIdx = 0;
+        const pendingRecords = [];
+        let flushChain = Promise.resolve();
 
-        for (let i = 0; i < total; i++) {
-            if (state.batchState.cancelled) break;
-            const chatId = canonicalChatId(chatIds[i]);
-            emitBatchProgress({
-                jobId,
-                action: 'hydrate',
-                current: i + 1,
-                total,
-                succeeded,
-                failed,
-                done: false,
-                currentChatId: chatId,
-            });
+        const flushRecords = (force = false) => {
+            if (!force && pendingRecords.length < 8) return flushChain;
+            if (pendingRecords.length === 0) return flushChain;
+            const batch = pendingRecords.splice(0, pendingRecords.length);
+            flushChain = flushChain.then(() =>
+                sendRuntimeMessage({ type: 'UPSERT_CHATS', records: batch })
+            );
+            return flushChain;
+        };
 
-            let convEl = pickConnectedEl(sidebarMap.get(chatId), findConversationElement(chatId, { allowFirstFallback: false }));
-            if (!convEl) convEl = await findConversationWithScroll(chatId, 45);
-
-            if (!convEl) {
-                failed++;
-                continue;
-            }
-
-            const prevRouteChatId = extractChatId(location.pathname);
-            const prevDomSig = extractCurrentChatMessagesFromDom()
-                .map((m) => `${m.role}:${(m.content || '').slice(0, 60)}`)
-                .join('|');
-
-            const clickTarget = convEl.matches('a[href]') ? convEl : convEl.querySelector('a[href]') || convEl;
-            convEl.scrollIntoView({ block: 'nearest' });
-            clickTarget.click();
-
-            const entered = await waitForCondition(() => extractChatId(location.pathname) === chatId, 3500, 80);
-            if (!entered) {
-                failed++;
-                continue;
-            }
-
-            // 等待旧对话 DOM 切换出去并加载新对话正文，避免抢抓上一条对话内容
-            await sleep(450);
-            if (prevRouteChatId && prevRouteChatId !== chatId && prevDomSig) {
-                await waitForCondition(() => {
-                    if (isMainChatLoading()) return true;
-                    const curSig = extractCurrentChatMessagesFromDom()
-                        .map((m) => `${m.role}:${(m.content || '').slice(0, 60)}`)
-                        .join('|');
-                    return curSig !== prevDomSig;
-                }, 2200, 80);
-            }
-            await waitForCondition(() => !isMainChatLoading() && extractCurrentChatMessagesFromDom().length > 0, 8000, 140);
-
-            // 等待正文长度稳定后再提取，确保长对话与代码块完整渲染
-            let messages = extractCurrentChatMessagesFromDom();
-            let lastScore = messages.reduce((sum, m) => sum + (m.content?.length || 0), 0);
-            for (let settle = 0; settle < 3; settle++) {
-                await sleep(320);
-                const nextMsgs = extractCurrentChatMessagesFromDom();
-                const nextScore = nextMsgs.reduce((sum, m) => sum + (m.content?.length || 0), 0);
-                if (nextMsgs.length === messages.length && nextScore === lastScore && !isMainChatLoading()) {
-                    messages = nextMsgs;
-                    break;
+        const rpcWorker = async (slot) => {
+            if (slot > 0) await sleep(60 * slot);
+            while (!state.batchState.cancelled) {
+                const idx = nextIdx++;
+                if (idx >= total) return;
+                const chatId = canonicalChatId(chatIds[idx]);
+                if (!chatId) {
+                    completed++;
+                    failed++;
+                    continue;
                 }
-                messages = nextMsgs;
-                lastScore = nextScore;
-            }
 
-            if (messages.length > 0) {
-                const title = extractCleanTitle(convEl);
-                await sendRuntimeMessage({
-                    type: 'UPSERT_CHATS',
-                    records: [
-                        {
-                            id: chatId,
-                            title: title || undefined,
-                            messages,
-                            bodyFormat: 'markdown',
-                            messageCount: messages.length,
-                            forceMessages: true,
-                        },
-                    ],
+                let res = await execChatDetailRpcOnPage(chatId, 10000);
+                if (!res?.ok && res?.reason === 'rate_limited') {
+                    await sleep(1200);
+                    res = await execChatDetailRpcOnPage(chatId, 10000);
+                }
+
+                let messages = [];
+                if (res?.ok && res.text) {
+                    const envelopes = parseBatchExecuteText(res.text);
+                    for (const env of envelopes) {
+                        const parsedMsgs = extractMessagesFromDetailPayload(env.data, chatId);
+                        if (parsedMsgs.length > messages.length) {
+                            messages = parsedMsgs;
+                        }
+                    }
+                }
+
+                if (messages.length > 0) {
+                    pendingRecords.push({
+                        id: chatId,
+                        messages,
+                        bodyFormat: 'markdown',
+                        messageCount: messages.length,
+                        forceMessages: true,
+                    });
+                    succeeded++;
+                    completed++;
+                    await flushRecords(false);
+                } else {
+                    domFallbackIds.push(chatId);
+                }
+
+                emitBatchProgress({
+                    jobId,
+                    action: 'hydrate',
+                    current: Math.min(total, completed),
+                    total,
+                    succeeded,
+                    failed,
+                    done: false,
+                    currentChatId: chatId,
                 });
-                succeeded++;
-            } else {
-                failed++;
+                await sleep(30);
             }
-        }
+        };
 
-        // 尽量切回原对话
-        const origId = extractChatId(originalPath);
-        if (origId && extractChatId(location.pathname) !== origId) {
-            const origEl = findConversationByChatId(getSidebarRoot(), origId);
-            if (origEl) origEl.click();
+        await Promise.all(
+            Array.from({ length: Math.min(DETAIL_CONCURRENCY, total) }, (_, slot) => rpcWorker(slot))
+        );
+        await flushRecords(true);
+        await flushChain;
+
+        // 阶段 2：仅对 RPC 未能提取到正文的少量对话走侧边栏点开兜底
+        if (domFallbackIds.length > 0 && !state.batchState.cancelled) {
+            const originalPath = location.pathname;
+            await ensureSidebarExpanded();
+            const sidebarMap = buildSidebarElementsMap();
+            await collectMissingSidebarElements(sidebarMap, domFallbackIds, 150);
+
+            for (let i = 0; i < domFallbackIds.length; i++) {
+                if (state.batchState.cancelled) break;
+                const chatId = domFallbackIds[i];
+                completed++;
+                emitBatchProgress({
+                    jobId,
+                    action: 'hydrate',
+                    current: Math.min(total, completed),
+                    total,
+                    succeeded,
+                    failed,
+                    done: false,
+                    currentChatId: chatId,
+                });
+
+                let convEl = pickConnectedEl(
+                    sidebarMap.get(chatId),
+                    findConversationElement(chatId, { allowFirstFallback: false })
+                );
+                if (!convEl) convEl = await findConversationWithScroll(chatId, 150);
+
+                if (!convEl) {
+                    failed++;
+                    continue;
+                }
+
+                const prevRouteChatId = extractChatId(location.pathname);
+                const prevDomSig = extractCurrentChatMessagesFromDom()
+                    .map((m) => `${m.role}:${(m.content || '').slice(0, 60)}`)
+                    .join('|');
+
+                const clickTarget = convEl.matches('a[href]') ? convEl : convEl.querySelector('a[href]') || convEl;
+                convEl.scrollIntoView({ block: 'nearest' });
+                clickTarget.click();
+
+                const entered = await waitForCondition(() => extractChatId(location.pathname) === chatId, 3500, 80);
+                if (!entered) {
+                    failed++;
+                    continue;
+                }
+
+                await sleep(450);
+                if (prevRouteChatId && prevRouteChatId !== chatId && prevDomSig) {
+                    await waitForCondition(() => {
+                        if (isMainChatLoading()) return true;
+                        const curSig = extractCurrentChatMessagesFromDom()
+                            .map((m) => `${m.role}:${(m.content || '').slice(0, 60)}`)
+                            .join('|');
+                        return curSig !== prevDomSig;
+                    }, 2200, 80);
+                }
+                await waitForCondition(
+                    () => !isMainChatLoading() && extractCurrentChatMessagesFromDom().length > 0,
+                    8000,
+                    140
+                );
+
+                let messages = extractCurrentChatMessagesFromDom();
+                let lastScore = messages.reduce((sum, m) => sum + (m.content?.length || 0), 0);
+                for (let settle = 0; settle < 3; settle++) {
+                    await sleep(320);
+                    const nextMsgs = extractCurrentChatMessagesFromDom();
+                    const nextScore = nextMsgs.reduce((sum, m) => sum + (m.content?.length || 0), 0);
+                    if (nextMsgs.length === messages.length && nextScore === lastScore && !isMainChatLoading()) {
+                        messages = nextMsgs;
+                        break;
+                    }
+                    messages = nextMsgs;
+                    lastScore = nextScore;
+                }
+
+                if (messages.length > 0) {
+                    const title = extractCleanTitle(convEl);
+                    await sendRuntimeMessage({
+                        type: 'UPSERT_CHATS',
+                        records: [
+                            {
+                                id: chatId,
+                                title: title || undefined,
+                                messages,
+                                bodyFormat: 'markdown',
+                                messageCount: messages.length,
+                                forceMessages: true,
+                            },
+                        ],
+                    });
+                    succeeded++;
+                } else {
+                    failed++;
+                }
+            }
+
+            const origId = extractChatId(originalPath);
+            if (origId && extractChatId(location.pathname) !== origId) {
+                const origEl = findConversationByChatId(getSidebarRoot(), origId);
+                if (origEl) origEl.click();
+            }
         }
 
         const cancelled = state.batchState.cancelled;
@@ -2913,7 +3526,8 @@
                 syncVisibleChatsToStorage({
                     forceMessages: true,
                     fullReconcile: Boolean(msg.fullReconcile),
-                }).then(() => sendResponse({ ok: true }));
+                    rpcFullIfReady: Boolean(msg.rpcFullIfReady),
+                }).then((syncRes) => sendResponse({ ok: true, ...(syncRes || {}) }));
                 return true;
             }
             if (msg.type === 'BATCH_OPERATION') {
@@ -2941,6 +3555,18 @@
             if (changes[STORAGE_KEYS.RPC_TEMPLATE]) {
                 state.rpcTemplate = changes[STORAGE_KEYS.RPC_TEMPLATE].newValue || null;
             }
+            if (changes[STORAGE_KEYS.LIST_RPC_TEMPLATE]) {
+                state.listRpcTemplate = changes[STORAGE_KEYS.LIST_RPC_TEMPLATE].newValue || null;
+                if (state.listRpcTemplate?.rpcId) {
+                    postPageBridge('SEED_LIST_RPC_TEMPLATE', { template: state.listRpcTemplate });
+                }
+            }
+            if (changes[STORAGE_KEYS.DETAIL_RPC_TEMPLATE]) {
+                state.detailRpcTemplate = changes[STORAGE_KEYS.DETAIL_RPC_TEMPLATE].newValue || null;
+                if (state.detailRpcTemplate?.rpcId) {
+                    postPageBridge('SEED_DETAIL_RPC_TEMPLATE', { template: state.detailRpcTemplate });
+                }
+            }
         });
     }
 
@@ -2953,18 +3579,33 @@
         bindExtensionMessages();
         bindUiAndRouteTrackers();
 
-        const [settings, processed, rpcTemplate] = await Promise.all([
+        const [settings, processed, rpcTemplate, listRpcTemplate, detailRpcTemplate] = await Promise.all([
             getSettings(),
             getProcessedIds(),
             getRpcTemplate(),
+            getListRpcTemplate(),
+            getDetailRpcTemplate(),
         ]);
         state.settings = settings;
         state.processedIds = new Set(processed.map(canonicalChatId));
         state.rpcTemplate = rpcTemplate;
+        state.listRpcTemplate = listRpcTemplate;
+        state.detailRpcTemplate = detailRpcTemplate;
+
+        if (listRpcTemplate?.rpcId) {
+            postPageBridge('SEED_LIST_RPC_TEMPLATE', { template: listRpcTemplate });
+        }
+        if (detailRpcTemplate?.rpcId) {
+            postPageBridge('SEED_DETAIL_RPC_TEMPLATE', { template: detailRpcTemplate });
+        }
+        postPageBridge('GET_PAGE_LIST_STATE');
 
         syncFloatingBar();
         scanInitialInlineScripts();
         scheduleSync(700);
+        setTimeout(() => {
+            syncVisibleChatsToStorage({ rpcFullIfReady: true });
+        }, 1200);
         log('Gemini 扩展内容脚本已初始化', { currentPath: state.currentPath });
     }
 
