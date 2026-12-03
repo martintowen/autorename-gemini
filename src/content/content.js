@@ -60,6 +60,7 @@
         lastMenuContextChatId: null,
         lastPendingDelete: null, // { chatId, at }
         lastPromptSubmitTime: 0,
+        lastPromptSubmitChatId: null,
         syncTimer: null,
         syncFirstQueuedAt: 0,
     };
@@ -373,13 +374,16 @@
     function findSidebarScrollContainer(sidebar) {
         if (!sidebar) return null;
         const candidates = [
-            sidebar.querySelector('[class*="overflow"], [class*="scroll"], mat-nav-list, .conversations-container'),
+            sidebar.querySelector(
+                'infinite-scroller, [class*="scroller"], [class*="overflow"], [class*="scroll"], mat-nav-list, .conversations-container'
+            ),
+            sidebar,
             ...Array.from(sidebar.querySelectorAll('div, nav, ul')),
         ].filter(Boolean);
         for (const el of candidates) {
             const style = window.getComputedStyle(el);
             if (
-                (style.overflowY === 'auto' || style.overflowY === 'scroll') &&
+                (style.overflowY === 'auto' || style.overflowY === 'scroll' || style.overflowY === 'overlay') &&
                 el.scrollHeight > el.clientHeight + 40
             ) {
                 return el;
@@ -435,7 +439,8 @@
     }
 
     function extractCodeBlockMarkdown(el) {
-        const langEl = el.querySelector('.code-block-decoration span, .code-block-decoration, [class*="language-"]');
+        const wrapper = el.closest?.('code-block, .code-block') || el;
+        const langEl = wrapper.querySelector('.code-block-decoration span, .code-block-decoration, [class*="language-"]');
         let lang = '';
         if (langEl) {
             const cls = String(langEl.className || '');
@@ -505,7 +510,7 @@
             if (tex) return `$${tex}$`;
         }
 
-        if (tag === 'code-block' || tag === 'pre') {
+        if (tag === 'code-block' || tag === 'pre' || el.classList?.contains('code-block')) {
             return extractCodeBlockMarkdown(el);
         }
 
@@ -519,18 +524,33 @@
         }
 
         if (tag === 'strong' || tag === 'b') {
-            const inner = serializeChildrenToMarkdown(el, listDepth).trim();
-            return inner ? `**${inner}**` : '';
+            return wrapInlineMarkdown(serializeChildrenToMarkdown(el, listDepth), '**');
         }
 
         if (tag === 'em' || tag === 'i') {
-            const inner = serializeChildrenToMarkdown(el, listDepth).trim();
-            return inner ? `*${inner}*` : '';
+            return wrapInlineMarkdown(serializeChildrenToMarkdown(el, listDepth), '*');
         }
 
         if (tag === 'del' || tag === 's') {
-            const inner = serializeChildrenToMarkdown(el, listDepth).trim();
-            return inner ? `~~${inner}~~` : '';
+            return wrapInlineMarkdown(serializeChildrenToMarkdown(el, listDepth), '~~');
+        }
+
+        if (tag === 'span') {
+            const inner = serializeChildrenToMarkdown(el, listDepth);
+            const fw = el.style?.fontWeight || '';
+            const fs = el.style?.fontStyle || '';
+            const td = el.style?.textDecorationLine || el.style?.textDecoration || '';
+            let out = inner;
+            if (fw === 'bold' || Number(fw) >= 600) {
+                out = wrapInlineMarkdown(out, '**');
+            }
+            if (fs === 'italic') {
+                out = wrapInlineMarkdown(out, '*');
+            }
+            if (td.includes('line-through')) {
+                out = wrapInlineMarkdown(out, '~~');
+            }
+            return out;
         }
 
         if (tag === 'code') {
@@ -596,9 +616,26 @@
         return inner;
     }
 
+    function wrapInlineMarkdown(raw, marker) {
+        const str = String(raw || '');
+        const match = str.match(/^(\s*)([\s\S]*?)(\s*)$/);
+        if (!match || !match[2]) return str;
+        const inner = match[2];
+        if (inner.includes('\n\n')) {
+            const wrapped = inner
+                .split(/\n{2,}/)
+                .map((part) => (part.trim() ? `${marker}${part.trim()}${marker}` : ''))
+                .filter(Boolean)
+                .join('\n\n');
+            return `${match[1]}${wrapped}${match[3]}`;
+        }
+        return `${match[1]}${marker}${inner.replace(/\n+/g, ' ')}${marker}${match[3]}`;
+    }
+
     function serializeChildrenToMarkdown(parent, listDepth = 0) {
         let out = '';
-        for (const child of parent.childNodes) {
+        const children = parent.shadowRoot ? parent.shadowRoot.childNodes : parent.childNodes;
+        for (const child of children) {
             out += serializeNodeToMarkdown(child, listDepth);
         }
         return out;
@@ -639,20 +676,22 @@
                 if (text) turns.push({ role: 'user', content: text });
             } else if (tag === 'model-response' || roleAttr === 'model') {
                 const thoughtEl = node.querySelector(
-                    '.thoughts-content, [data-test-id="thought-process"], model-thoughts, [class*="thought-content"]'
+                    '.thoughts-content, [data-test-id="thoughts-content"], [data-test-id="thought-process"], model-thoughts, [class*="thought-content"]'
                 );
                 const thinking = thoughtEl ? domToMarkdown(thoughtEl) : '';
 
                 // 排除思考区内部元素，避免把思维链误当作正文
                 const candidateEls = Array.from(
-                    node.querySelectorAll('.model-response-text, message-content, .markdown')
+                    node.querySelectorAll('.model-response-text, message-content, .markdown, markdown')
                 ).filter((el) => {
                     if (
-                        el.closest('.thoughts-content, [data-test-id="thought-process"], model-thoughts, [class*="thought-content"]')
+                        el.closest(
+                            '.thoughts-content, [data-test-id="thoughts-content"], [data-test-id="thought-process"], model-thoughts, [class*="thought-content"]'
+                        )
                     ) {
                         return false;
                     }
-                    const parentMatch = el.parentElement?.closest('.model-response-text, message-content, .markdown');
+                    const parentMatch = el.parentElement?.closest('.model-response-text, message-content, .markdown, markdown');
                     return !parentMatch || !node.contains(parentMatch);
                 });
 
@@ -802,38 +841,57 @@
     async function syncVisibleChatsToStorage({ forceMessages = false, fullReconcile = false } = {}) {
         const recordsById = new Map();
         const liveIds = [];
+        let topOrderedIds = null;
         let canPruneMissing = false;
+        const syncTs = Date.now();
 
         if (fullReconcile) {
             const { entries, verified } = await collectAllSidebarEntriesForReconcile();
+            const orderedIds = [];
             for (const entry of entries) {
                 liveIds.push(entry.id);
+                orderedIds.push(entry.id);
                 if (!entry.title || PLACEHOLDER_TITLES.has(entry.title.toLowerCase())) continue;
                 const captured = state.capturedMeta.get(entry.id);
                 const titleParsedTs = parseTimestampFromTitle(entry.title);
                 const createdAt = captured?.createdAt || titleParsedTs || null;
-                const updatedAt = captured?.updatedAt || titleParsedTs || null;
+                const updatedAt = captured?.updatedAt || null;
                 recordsById.set(entry.id, {
                     id: entry.id,
                     title: entry.title,
                     titleSource: 'dom',
                     sidebarOrder: entry.order,
+                    sidebarSyncedAt: syncTs,
                     url: `${location.origin}/app/${entry.id}`,
                     createdAt,
                     updatedAt,
                     timestampSource: captured?.createdAt ? captured.timestampSource : titleParsedTs ? 'title' : 'observed',
                 });
             }
+            if (orderedIds.length > 0) {
+                topOrderedIds = orderedIds;
+            }
             canPruneMissing = verified;
         } else {
             const sidebar = getSidebarRoot();
+            const scroller = findSidebarScrollContainer(sidebar);
+            const sidebarExpanded = Boolean(sidebar && isSidebarExpanded(sidebar));
+            const isTopAnchoredOrder =
+                sidebarExpanded &&
+                !isSidebarLoading(sidebar) &&
+                !state.batchState.running &&
+                (!scroller || scroller.scrollTop <= 4);
             const items = getConversationListElements(sidebar, true);
+            const orderedIds = [];
             let orderSeq = 0;
 
             for (const el of items) {
                 const id = getElementChatId(el);
                 if (!id) continue;
                 liveIds.push(id);
+                if (isTopAnchoredOrder) {
+                    orderedIds.push(id);
+                }
                 let title = extractCleanTitle(el);
                 const opt = state.optimisticTitles.get(id);
                 if (opt && Date.now() < opt.expiresAt && title !== opt.title) {
@@ -847,23 +905,30 @@
                 const captured = state.capturedMeta.get(id);
                 const titleParsedTs = parseTimestampFromTitle(title);
                 const createdAt = captured?.createdAt || titleParsedTs || null;
-                const updatedAt = captured?.updatedAt || titleParsedTs || null;
+                const updatedAt = captured?.updatedAt || null;
 
-                recordsById.set(id, {
+                const rec = {
                     id,
                     title,
                     titleSource: 'dom',
-                    sidebarOrder: orderSeq++,
                     url: `${location.origin}/app/${id}`,
                     createdAt,
                     updatedAt,
                     timestampSource: captured?.createdAt ? captured.timestampSource : titleParsedTs ? 'title' : 'observed',
-                });
+                };
+                if (isTopAnchoredOrder) {
+                    rec.sidebarOrder = orderSeq++;
+                    rec.sidebarSyncedAt = syncTs;
+                }
+                recordsById.set(id, rec);
+            }
+
+            if (isTopAnchoredOrder && orderedIds.length > 0) {
+                topOrderedIds = orderedIds;
             }
 
             // 当侧边栏已展开且没有滚动溢出时，当前 DOM 即包含全部对话，可安全清理在 Gemini 已删除的记录
-            if (sidebar && isSidebarExpanded(sidebar) && !isSidebarLoading(sidebar) && items.length > 0) {
-                const scroller = findSidebarScrollContainer(sidebar);
+            if (sidebarExpanded && !isSidebarLoading(sidebar) && items.length > 0) {
                 if (!scroller || scroller.scrollHeight <= scroller.clientHeight + 20) {
                     canPruneMissing = true;
                 }
@@ -888,9 +953,13 @@
             };
             if (messages.length > 0) {
                 existing.messages = messages;
+                existing.bodyFormat = 'markdown';
                 existing.messageCount = messages.length;
                 if (forceMessages) existing.forceMessages = true;
-                if (Date.now() - state.lastPromptSubmitTime < 30000) {
+                if (
+                    state.lastPromptSubmitChatId === currentId &&
+                    Date.now() - state.lastPromptSubmitTime < 30000
+                ) {
                     existing.activityUpdatedAt = Date.now();
                 }
                 if (!existing.title) {
@@ -911,9 +980,14 @@
                 records,
                 liveIds,
                 pruneMissing: true,
+                topOrderedIds,
             });
         } else if (records.length > 0) {
-            await sendRuntimeMessage({ type: 'UPSERT_CHATS', records });
+            await sendRuntimeMessage({
+                type: 'UPSERT_CHATS',
+                records,
+                topOrderedIds,
+            });
         }
     }
 
@@ -1602,6 +1676,7 @@
             manual = false,
             allowFirstFallback = false,
             tag = undefined,
+            includeDefaultTag = false,
             position = undefined,
             forceReapply = false,
             allowScrollSearch = false,
@@ -1668,37 +1743,37 @@
             const { ts, source } = await resolveTimestampForChat(canonical, chatsMap);
             const cleanExplicitTag = tag !== undefined ? String(tag || '').trim() : undefined;
 
-            // 仅扩展内本地模式：毫秒级写入 localTimestamp 和 localTags，不改 Gemini 原生标题
+            // 仅扩展内本地模式：毫秒级写入 localTimestamp（时间戳与标签分离：不强行覆盖标签）
             if (isLocalOnlyMode) {
                 const pos = position || state.settings.position || 'prefix';
                 let formattedTime = formatTimestamp(ts, getActiveTemplate(state.settings)).trim();
                 if (pos === 'suffix' && formattedTime.endsWith('|')) {
                     formattedTime = formattedTime.replace(/\s*\|$/, '').trim();
                 }
-                const desiredTag =
-                    cleanExplicitTag !== undefined ? cleanExplicitTag : String(state.settings.defaultTag || '').trim();
                 const prevLocalTags = Array.isArray(stored?.localTags) ? stored.localTags : [];
-                const nextLocalTags =
-                    cleanExplicitTag !== undefined
-                        ? cleanExplicitTag
-                            ? [cleanExplicitTag]
-                            : []
-                        : desiredTag && prevLocalTags.length === 0
-                          ? [desiredTag]
-                          : prevLocalTags;
+                let nextLocalTags = prevLocalTags;
+                if (cleanExplicitTag !== undefined) {
+                    nextLocalTags = cleanExplicitTag ? [cleanExplicitTag] : [];
+                } else if (includeDefaultTag && prevLocalTags.length === 0) {
+                    const defTag = String(state.settings.defaultTag || '').trim();
+                    if (defTag) nextLocalTags = [defTag];
+                }
 
                 const record = {
                     id: canonical,
                     title: originalTitle,
                     localTimestamp: { ms: ts, text: formattedTime, position: pos },
-                    localTags: nextLocalTags,
                 };
+                if (nextLocalTags !== prevLocalTags || cleanExplicitTag !== undefined) {
+                    record.localTags = nextLocalTags;
+                }
                 await persistRenameOutcome(record, { markProcessed: true }, batchContext);
                 const displayTitle = buildDisplayTitleFromRecord({ ...stored, ...record }, state.settings);
-                if (manual) showToast(`已在扩展内添加（${source}）：${displayTitle}`, 'success', 3600);
+                if (manual) showToast(`已在扩展内添加时间戳（${source}）：${displayTitle}`, 'success', 3600);
                 return { ok: true, newTitle: displayTitle, method: 'local' };
             }
 
+            const storedAppliedTags = Array.isArray(stored?.appliedTags) ? stored.appliedTags : [];
             const newTitle = buildFormattedTitle({
                 rawTitle: originalTitle,
                 timestampMs: ts,
@@ -1707,6 +1782,8 @@
                 position,
                 includeTimestamp: true,
                 preserveExistingTags: cleanExplicitTag === undefined,
+                useDefaultTag: includeDefaultTag,
+                extraTags: storedAppliedTags,
             });
 
             if (newTitle === originalTitle) {
@@ -1723,12 +1800,14 @@
                 return res;
             }
 
-            const usedTag =
+            const addedDefaultTag =
                 cleanExplicitTag !== undefined
                     ? cleanExplicitTag
-                    : String(state.settings.defaultTag || '').trim();
+                    : includeDefaultTag
+                      ? String(state.settings.defaultTag || '').trim()
+                      : '';
             const nextAppliedTags = Array.from(
-                new Set([...(Array.isArray(stored?.appliedTags) ? stored.appliedTags : []), ...(usedTag ? [usedTag] : [])])
+                new Set([...storedAppliedTags, ...(addedDefaultTag ? [addedDefaultTag] : [])])
             );
 
             const record = {
@@ -1743,7 +1822,7 @@
             }
 
             await persistRenameOutcome(record, { markProcessed: true }, batchContext);
-            if (manual) showToast(`已重命名（${source}）：${newTitle}`, 'success', 3600);
+            if (manual) showToast(`已添加时间戳（${source}）：${newTitle}`, 'success', 3600);
             return { ok: true, newTitle, method: res.method };
         } catch (err) {
             warn('重命名失败:', err);
@@ -1758,7 +1837,7 @@
         chatId,
         {
             manual = false,
-            alsoRemoveTags = true,
+            alsoRemoveTags = false,
             allowScrollSearch = false,
             batchContext = null,
             sidebarMap = null,
@@ -1800,11 +1879,13 @@
                 }
             }
 
-            if (!convEl && !currentTitle && !hasLocalTs && !hasLocalTags) {
+            if (!convEl && !currentTitle && !hasLocalTs && !(alsoRemoveTags && hasLocalTags)) {
                 if (manual) showToast('未在左侧边栏找到对应对话。', 'error');
                 return { ok: false, reason: 'not_found' };
             }
-            if (!currentTitle && !hasLocalTs && !hasLocalTags) return { ok: false, reason: 'empty_title' };
+            if (!currentTitle && !hasLocalTs && !(alsoRemoveTags && hasLocalTags)) {
+                return { ok: false, reason: 'empty_title' };
+            }
 
             let nextTitle = currentTitle
                 ? alsoRemoveTags
@@ -1812,26 +1893,25 @@
                     : stripTimestamp(currentTitle, state.settings, extraTags)
                 : '';
 
-            // 若精确撤回刚添加的命名且未改动过标题，则恢复 lastRename.before
+            // 仅在同时移除标签时才恢复 lastRename.before，避免误删保留的标签
             if (
+                alsoRemoveTags &&
                 currentTitle &&
                 stored?.lastRename?.after === currentTitle &&
                 stored?.lastRename?.before &&
                 !hasTimestamp(stored.lastRename.before, state.settings)
             ) {
                 const beforeMeta = parseTitleMeta(stored.lastRename.before, state.settings, extraTags);
-                if (alsoRemoveTags) {
-                    nextTitle = beforeMeta.cleanTitle || stored.lastRename.before;
-                } else if (!hasTimestamp(currentTitle, state.settings)) {
-                    nextTitle = stored.lastRename.before;
-                }
+                nextTitle = beforeMeta.cleanTitle || stored.lastRename.before;
             }
 
             const titleNeedsRename = Boolean(currentTitle && nextTitle && nextTitle !== currentTitle);
             const localNeedsClear = hasLocalTs || (alsoRemoveTags && hasLocalTags);
 
             if (!titleNeedsRename && !localNeedsClear) {
-                if (manual) showToast('当前标题未检测到可移除的时间戳或标签。', 'info');
+                if (manual) {
+                    showToast(alsoRemoveTags ? '当前标题未检测到可移除的时间戳或标签。' : '当前标题未检测到可移除的时间戳。', 'info');
+                }
                 return { ok: true, skipped: true };
             }
 
@@ -1891,33 +1971,49 @@
         } = {}
     ) {
         if (!batchContext && state.isRenaming) return { ok: false, reason: 'busy' };
-        if (!chatId) return { ok: false, reason: 'no_chat_id' };
+        if (!chatId) {
+            if (manual) showToast('当前是空白新对话，请先发送消息后再操作标签。', 'warn');
+            return { ok: false, reason: 'no_chat_id' };
+        }
 
         const canonical = canonicalChatId(chatId);
         const cleanTag = String(tag || '').trim();
-
-        // 仅扩展内本地模式：直接写本地记录，无需修改 Gemini 标题
-        if (state.settings.tagSyncMode === 'local_only') {
-            const nextLocalTags = cleanTag ? [cleanTag] : [];
-            await persistRenameOutcome({ id: canonical, localTags: nextLocalTags }, {}, batchContext);
-            if (manual) {
-                showToast(cleanTag ? `已本地标记「${cleanTag}」` : '已清除本地标签', 'success');
-            }
-            return { ok: true, method: 'local' };
-        }
 
         const manageLock = !batchContext;
         if (manageLock) state.isRenaming = true;
         try {
             const chatsMap = batchContext?.chatsMap || (await getChatsMap());
+            const stored = chatsMap[canonical];
+            const extraTags = Array.isArray(stored?.appliedTags) ? stored.appliedTags : [];
+
+            // 仅扩展内本地模式：直接写本地记录，但移除标签时若 Gemini 标题仍残留旧标签则一并清理
+            if (state.settings.tagSyncMode === 'local_only') {
+                const hasTitleTags =
+                    Boolean(stored?.title) &&
+                    extractTagsFromTitle(stored.title, state.settings, extraTags).length > 0;
+                if (cleanTag || !hasTitleTags) {
+                    const prevLocalTags = Array.isArray(stored?.localTags) ? stored.localTags : [];
+                    const nextLocalTags = cleanTag ? [cleanTag] : [];
+                    if (!cleanTag && prevLocalTags.length === 0 && !stored?.appliedTags) {
+                        if (manual) showToast('当前对话没有可移除的标签。', 'info');
+                        return { ok: true, skipped: true };
+                    }
+                    const rec = { id: canonical, localTags: nextLocalTags };
+                    if (!cleanTag) rec.appliedTags = null;
+                    await persistRenameOutcome(rec, {}, batchContext);
+                    if (manual) {
+                        showToast(cleanTag ? `已本地添加标签「${cleanTag}」` : '已移除标签', 'success');
+                    }
+                    return { ok: true, method: 'local' };
+                }
+            }
+
             let { convEl, title: currentTitle } = resolveTargetChatContext(canonical, {
                 allowFirstFallback: false,
                 allowScrollSearch,
                 sidebarMap,
                 chatsMap,
             });
-            const stored = chatsMap[canonical];
-            const extraTags = Array.isArray(stored?.appliedTags) ? stored.appliedTags : [];
 
             if (!convEl && !currentTitle && allowUi) {
                 await ensureSidebarExpanded();
@@ -1941,7 +2037,7 @@
 
             let nextTitle = '';
             if (meta.hasTimestamp) {
-                // 保留原有时间戳字符串，仅替换/移除标签与调整位置
+                // 保留原有时间戳字符串，仅添加/替换/移除标签
                 const badges = [meta.timestampText, tagPart].filter(Boolean).join(' ').trim();
                 nextTitle = pos === 'suffix' ? `${meta.cleanTitle} ${badges}` : `${badges} ${meta.cleanTitle}`;
             } else {
@@ -1953,33 +2049,43 @@
             }
             nextTitle = nextTitle.replace(/\s+/g, ' ').trim();
 
-            if (!nextTitle || nextTitle === currentTitle) {
+            const hasLocalTags = Array.isArray(stored?.localTags) && stored.localTags.length > 0;
+            if (!nextTitle || (nextTitle === currentTitle && !(cleanTag === '' && hasLocalTags))) {
+                if (manual) {
+                    showToast(cleanTag ? `当前已带标签「${cleanTag}」` : '当前对话没有可移除的标签。', 'info');
+                }
                 return { ok: true, skipped: true };
             }
 
-            const res = await executeRenameForChat(canonical, convEl, nextTitle, {
-                allowScrollSearch,
-                allowUi,
-                sidebarMap,
-            });
-            if (!res.ok) {
-                if (manual && res.message) showToast(res.message, 'error');
-                return res;
+            let method = 'local';
+            if (nextTitle !== currentTitle) {
+                const res = await executeRenameForChat(canonical, convEl, nextTitle, {
+                    allowScrollSearch,
+                    allowUi,
+                    sidebarMap,
+                });
+                if (!res.ok) {
+                    if (manual && res.message) showToast(res.message, 'error');
+                    return res;
+                }
+                method = res.method;
             }
 
             await persistRenameOutcome(
                 {
                     id: canonical,
                     title: nextTitle,
-                    titleSource: 'rename',
-                    localTags: null,
+                    titleSource: nextTitle !== currentTitle ? 'rename' : stored?.titleSource,
+                    localTags: cleanTag ? null : [],
                     appliedTags: cleanTag ? [cleanTag] : null,
                 },
                 {},
                 batchContext
             );
-            if (manual) showToast(`已更新标签：${nextTitle}`, 'success');
-            return { ok: true, newTitle: nextTitle, method: res.method };
+            if (manual) {
+                showToast(cleanTag ? `已添加标签「${cleanTag}」` : '已移除标签', 'success');
+            }
+            return { ok: true, newTitle: nextTitle, method };
         } catch (err) {
             warn('设置标签失败:', err);
             return { ok: false, reason: 'exception' };
@@ -1999,6 +2105,8 @@
         const originalPath = location.pathname;
 
         await ensureSidebarExpanded();
+        const sidebarMap = buildSidebarElementsMap();
+        await collectMissingSidebarElements(sidebarMap, chatIds, 45);
 
         for (let i = 0; i < total; i++) {
             if (state.batchState.cancelled) break;
@@ -2014,16 +2122,22 @@
                 currentChatId: chatId,
             });
 
-            let convEl = findConversationElement(chatId, { allowFirstFallback: false });
-            if (!convEl) convEl = await findConversationWithScroll(chatId);
+            let convEl = pickConnectedEl(sidebarMap.get(chatId), findConversationElement(chatId, { allowFirstFallback: false }));
+            if (!convEl) convEl = await findConversationWithScroll(chatId, 45);
 
             if (!convEl) {
                 failed++;
                 continue;
             }
 
+            const prevRouteChatId = extractChatId(location.pathname);
+            const prevDomSig = extractCurrentChatMessagesFromDom()
+                .map((m) => `${m.role}:${(m.content || '').slice(0, 60)}`)
+                .join('|');
+
+            const clickTarget = convEl.matches('a[href]') ? convEl : convEl.querySelector('a[href]') || convEl;
             convEl.scrollIntoView({ block: 'nearest' });
-            convEl.click();
+            clickTarget.click();
 
             const entered = await waitForCondition(() => extractChatId(location.pathname) === chatId, 3500, 80);
             if (!entered) {
@@ -2031,12 +2145,34 @@
                 continue;
             }
 
-            // 等待对话正文加载完成并稳定
-            await sleep(550);
-            await waitForCondition(() => !isMainChatLoading() && extractCurrentChatMessagesFromDom().length > 0, 7000, 150);
+            // 等待旧对话 DOM 切换出去并加载新对话正文，避免抢抓上一条对话内容
             await sleep(450);
+            if (prevRouteChatId && prevRouteChatId !== chatId && prevDomSig) {
+                await waitForCondition(() => {
+                    if (isMainChatLoading()) return true;
+                    const curSig = extractCurrentChatMessagesFromDom()
+                        .map((m) => `${m.role}:${(m.content || '').slice(0, 60)}`)
+                        .join('|');
+                    return curSig !== prevDomSig;
+                }, 2200, 80);
+            }
+            await waitForCondition(() => !isMainChatLoading() && extractCurrentChatMessagesFromDom().length > 0, 8000, 140);
 
-            const messages = extractCurrentChatMessagesFromDom();
+            // 等待正文长度稳定后再提取，确保长对话与代码块完整渲染
+            let messages = extractCurrentChatMessagesFromDom();
+            let lastScore = messages.reduce((sum, m) => sum + (m.content?.length || 0), 0);
+            for (let settle = 0; settle < 3; settle++) {
+                await sleep(320);
+                const nextMsgs = extractCurrentChatMessagesFromDom();
+                const nextScore = nextMsgs.reduce((sum, m) => sum + (m.content?.length || 0), 0);
+                if (nextMsgs.length === messages.length && nextScore === lastScore && !isMainChatLoading()) {
+                    messages = nextMsgs;
+                    break;
+                }
+                messages = nextMsgs;
+                lastScore = nextScore;
+            }
+
             if (messages.length > 0) {
                 const title = extractCleanTitle(convEl);
                 await sendRuntimeMessage({
@@ -2046,6 +2182,7 @@
                             id: chatId,
                             title: title || undefined,
                             messages,
+                            bodyFormat: 'markdown',
                             messageCount: messages.length,
                             forceMessages: true,
                         },
@@ -2109,7 +2246,7 @@
         scope = 'selected',
         tag = undefined,
         position = undefined,
-        alsoRemoveTags = true,
+        alsoRemoveTags = false,
         forceReapply = false,
         jobId = `job_${Date.now()}`,
     }) {
@@ -2124,19 +2261,32 @@
             const chatsMap = await getChatsMap();
             let targets = Array.from(new Set((chatIds || []).map(canonicalChatId).filter(Boolean)));
 
-            if (scope === 'untimestamped') {
+            if (scope && scope !== 'selected') {
                 const { entries } = await collectAllSidebarEntriesForReconcile();
+                const entryById = new Map(entries.map((e) => [e.id, e]));
+                const allIds = Array.from(new Set([...entries.map((e) => e.id), ...Object.keys(chatsMap)]));
                 targets = [];
-                for (const entry of entries) {
-                    const stored = chatsMap[entry.id];
-                    if (
-                        entry.id &&
-                        entry.title &&
-                        !PLACEHOLDER_TITLES.has(entry.title.toLowerCase()) &&
-                        !hasTimestamp(entry.title, state.settings) &&
-                        !stored?.localTimestamp
-                    ) {
-                        targets.push(entry.id);
+
+                for (const id of allIds) {
+                    const entry = entryById.get(id);
+                    const stored = chatsMap[id];
+                    const title = entry?.title || stored?.title || '';
+                    if (!title || PLACEHOLDER_TITLES.has(title.toLowerCase())) continue;
+
+                    const titleHasTs = hasTimestamp(title, state.settings);
+                    const hasAnyTs = titleHasTs || Boolean(stored?.localTimestamp);
+                    const titleTags = extractTagsFromTitle(title, state.settings, stored?.appliedTags);
+                    const hasAnyTag =
+                        titleTags.length > 0 || (Array.isArray(stored?.localTags) && stored.localTags.length > 0);
+
+                    if (scope === 'untimestamped' && !hasAnyTs) {
+                        targets.push(id);
+                    } else if (scope === 'all_timestamped' && hasAnyTs) {
+                        targets.push(id);
+                    } else if (scope === 'all') {
+                        targets.push(id);
+                    } else if (scope === 'all_tagged' && hasAnyTag) {
+                        targets.push(id);
                     }
                 }
             }
@@ -2161,21 +2311,30 @@
             const sidebarMap = buildSidebarElementsMap();
             const isLocalOnlyMode = state.settings.tagSyncMode === 'local_only';
             const hasAnyGeminiSideBadgeToStrip =
-                action === 'remove_timestamp' &&
-                targets.some((id) => {
-                    const stored = chatsMap[id];
-                    const t = stored?.title || '';
-                    if (!t) return true;
-                    if (hasTimestamp(t, state.settings)) return true;
-                    if (alsoRemoveTags && extractTagsFromTitle(t, state.settings, stored?.appliedTags).length > 0) {
-                        return true;
-                    }
-                    return false;
-                });
+                (action === 'remove_timestamp' &&
+                    targets.some((id) => {
+                        const stored = chatsMap[id];
+                        const t = stored?.title || '';
+                        if (!t) return true;
+                        if (hasTimestamp(t, state.settings)) return true;
+                        if (alsoRemoveTags && extractTagsFromTitle(t, state.settings, stored?.appliedTags).length > 0) {
+                            return true;
+                        }
+                        return false;
+                    })) ||
+                (action === 'set_tag' &&
+                    String(tag || '').trim() === '' &&
+                    targets.some((id) => {
+                        const stored = chatsMap[id];
+                        const t = stored?.title || '';
+                        return !t || extractTagsFromTitle(t, state.settings, stored?.appliedTags).length > 0;
+                    }));
 
             const isPureLocalBatch =
-                (isLocalOnlyMode && (action === 'add_timestamp' || action === 'set_tag')) ||
-                (action === 'remove_timestamp' && !hasAnyGeminiSideBadgeToStrip);
+                (isLocalOnlyMode &&
+                    (action === 'add_timestamp' || (action === 'set_tag' && String(tag || '').trim() !== ''))) ||
+                ((action === 'remove_timestamp' || (action === 'set_tag' && String(tag || '').trim() === '')) &&
+                    !hasAnyGeminiSideBadgeToStrip);
 
             if (!isPureLocalBatch) {
                 const needDomScan =
@@ -2415,6 +2574,7 @@
                         await renameConversationWithTimestamp(chatId, {
                             manual: false,
                             allowFirstFallback: true,
+                            includeDefaultTag: true,
                         });
                         return;
                     }
@@ -2478,20 +2638,29 @@
 
         const renameBtn = createEl('button', {
             type: 'button',
-            title: '给当前对话补加时间戳 (Alt+Shift+T)',
-            textContent: '🕒 补加时间戳',
+            title: '仅给当前对话补加时间戳 (Alt+Shift+T)',
+            textContent: '🕒 加时间戳',
         });
         renameBtn.addEventListener('click', () => {
             renameConversationWithTimestamp(extractChatId(location.pathname), { manual: true });
         });
 
-        const removeBtn = createEl('button', {
+        const removeTsBtn = createEl('button', {
             type: 'button',
-            title: '撤回或移除当前对话已添加的时间戳与标签',
-            textContent: '↩️ 移除时间/标签',
+            title: '仅移除当前对话的时间戳（保留标签）',
+            textContent: '↩️ 移时间戳',
         });
-        removeBtn.addEventListener('click', () => {
-            removeTimestampFromChat(extractChatId(location.pathname), { manual: true, alsoRemoveTags: true });
+        removeTsBtn.addEventListener('click', () => {
+            removeTimestampFromChat(extractChatId(location.pathname), { manual: true, alsoRemoveTags: false });
+        });
+
+        const removeTagBtn = createEl('button', {
+            type: 'button',
+            title: '仅移除当前对话的标签（保留时间戳）',
+            textContent: '🧹 移标签',
+        });
+        removeTagBtn.addEventListener('click', () => {
+            setChatTagOnPage(extractChatId(location.pathname), { tag: '', manual: true });
         });
 
         const managerBtn = createEl('button', {
@@ -2505,7 +2674,7 @@
             });
         });
 
-        wrap = createEl('div', { id: 'gemini-ts-floating-wrap' }, [renameBtn, removeBtn, managerBtn]);
+        wrap = createEl('div', { id: 'gemini-ts-floating-wrap' }, [renameBtn, removeTsBtn, removeTagBtn, managerBtn]);
         document.body.appendChild(wrap);
     }
 
@@ -2589,6 +2758,7 @@
                             target.closest?.('rich-textarea, [role="textbox"]'))
                     ) {
                         state.lastPromptSubmitTime = Date.now();
+                        state.lastPromptSubmitChatId = extractChatId(location.pathname);
                         scheduleSync(2500);
                     }
                 }
@@ -2604,6 +2774,7 @@
                 const aria = (btn.getAttribute('aria-label') || '').toLowerCase();
                 if (aria.includes('发送') || aria.includes('send') || btn.classList.contains('send-button')) {
                     state.lastPromptSubmitTime = Date.now();
+                    state.lastPromptSubmitChatId = extractChatId(location.pathname);
                     scheduleSync(2500);
                 } else if (state.lastPendingDelete) {
                     setTimeout(checkPendingDeleteRemoval, 450);
@@ -2638,7 +2809,14 @@
             if (msg.type === 'TRIGGER_REMOVE_CURRENT') {
                 removeTimestampFromChat(extractChatId(location.pathname), {
                     manual: true,
-                    alsoRemoveTags: msg.alsoRemoveTags !== false,
+                    alsoRemoveTags: Boolean(msg.alsoRemoveTags),
+                }).then(sendResponse);
+                return true;
+            }
+            if (msg.type === 'TRIGGER_TAG_CURRENT') {
+                setChatTagOnPage(extractChatId(location.pathname), {
+                    tag: msg.tag || '',
+                    manual: true,
                 }).then(sendResponse);
                 return true;
             }

@@ -302,20 +302,26 @@
         includeTimestamp = true,
         position = undefined,
         preserveExistingTags = false,
+        useDefaultTag = false,
+        extraTags = [],
     }) {
         const s = { ...DEFAULT_SETTINGS, ...(settings || {}) };
-        const meta = parseTitleMeta(rawTitle, s);
+        const meta = parseTitleMeta(rawTitle, s, extraTags);
         const coreTitle = meta.cleanTitle || String(rawTitle || '').trim();
 
-        const effectiveTag =
-            tag !== undefined
-                ? String(tag || '').trim()
-                : preserveExistingTags && meta.tags.length > 0
-                  ? meta.tags[0]
-                  : String(s.defaultTag || '').trim();
+        let effectiveTags = [];
+        if (tag !== undefined) {
+            const cleanTag = String(tag || '').trim();
+            if (cleanTag) effectiveTags = [cleanTag];
+        } else if (preserveExistingTags && meta.tags.length > 0) {
+            effectiveTags = meta.tags;
+        } else if (useDefaultTag) {
+            const def = String(s.defaultTag || '').trim();
+            if (def) effectiveTags = [def];
+        }
 
         const timePart = includeTimestamp ? formatTimestamp(timestampMs, getActiveTemplate(s)).trim() : '';
-        const tagPart = effectiveTag ? formatTag(effectiveTag, s.tagStyle) : '';
+        const tagPart = effectiveTags.map((t) => formatTag(t, s.tagStyle)).filter(Boolean).join(' ');
 
         // 当用户只选后缀且模板末尾带 '|'（如 YYYY-MM-DD HH:mm |）时，把 '|' 改成前置分隔或去掉尾部 '|' 更美观
         let normalizedTimePart = timePart;

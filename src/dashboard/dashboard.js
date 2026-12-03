@@ -17,7 +17,8 @@
         getTagList,
     } = globalThis.GeminiExt.timestamp;
     const { getChatsMap, getSettings, saveSettings } = globalThis.GeminiExt.storage;
-    const { serializeChat, buildExportFilename, getFormatMeta } = globalThis.GeminiExt.exporter;
+    const { serializeChat, buildExportFilename, getFormatMeta, renderMarkdownToHtml, markdownToPlainText } =
+        globalThis.GeminiExt.exporter;
     const { createZipBytes } = globalThis.GeminiExt.zip;
 
     const state = {
@@ -29,6 +30,7 @@
         sortDir: 'desc',
         selectedIds: new Set(),
         viewingChatId: null,
+        modalViewMode: 'auto', // 'auto' | 'source' | 'rendered'
         activeBatchJobId: null,
     };
 
@@ -42,8 +44,13 @@
         btnExportAll: document.getElementById('btn-export-all'),
         showingCount: document.getElementById('showing-count'),
         filterTabs: document.getElementById('filter-tabs'),
+        syncModeDot: document.getElementById('sync-mode-dot'),
+        subbarSyncMode: document.getElementById('subbar-sync-mode'),
         btnQuickBatchAdd: document.getElementById('btn-quick-batch-add'),
         btnQuickBatchRemove: document.getElementById('btn-quick-batch-remove'),
+        subbarTagSelect: document.getElementById('subbar-tag-select'),
+        btnQuickTagAdd: document.getElementById('btn-quick-tag-add'),
+        btnQuickTagRemove: document.getElementById('btn-quick-tag-remove'),
         btnManageTags: document.getElementById('btn-manage-tags'),
         btnHydrateMissing: document.getElementById('btn-hydrate-missing'),
         btnSyncTabs: document.getElementById('btn-sync-tabs'),
@@ -65,6 +72,9 @@
         modalBackdrop: document.getElementById('view-modal-backdrop'),
         modalTitle: document.getElementById('modal-chat-title'),
         modalMeta: document.getElementById('modal-chat-meta'),
+        modalViewToggle: document.getElementById('modal-view-toggle'),
+        btnModalSource: document.getElementById('btn-modal-source'),
+        btnModalRendered: document.getElementById('btn-modal-rendered'),
         modalOpenLink: document.getElementById('modal-open-link'),
         modalExportBtn: document.getElementById('modal-export-btn'),
         modalCloseBtn: document.getElementById('modal-close-btn'),
@@ -230,7 +240,8 @@
     }
 
     function buildSnippetAroundMatch(text, terms, radius = 38) {
-        const clean = String(text || '').replace(/\s+/g, ' ').trim();
+        const raw = els.exportFormat.value === 'text' ? markdownToPlainText(text) : String(text || '');
+        const clean = raw.replace(/\s+/g, ' ').trim();
         if (!clean) return '';
         const re = new RegExp(terms.map(escapeRegExp).join('|'), 'i');
         const m = re.exec(clean);
@@ -316,23 +327,51 @@
             if (state.sortKey === 'title') {
                 return (a.chat.displayTitle || a.chat.title).localeCompare(b.chat.displayTitle || b.chat.title, 'zh-CN') * dir;
             }
-            const getSortTs = (chat) => {
-                if (state.sortKey === 'createdAt') {
-                    return chat.createdAt || chat.firstSeenAt || 0;
+            if (state.sortKey === 'createdAt') {
+                const av = a.chat.createdAt || a.chat.firstSeenAt || 0;
+                const bv = b.chat.createdAt || b.chat.firstSeenAt || 0;
+                if (av !== bv) {
+                    if (av === 0) return 1;
+                    if (bv === 0) return -1;
+                    return (av - bv) * dir;
                 }
-                return chat.updatedAt || chat.createdAt || 0;
-            };
-            const av = getSortTs(a.chat);
-            const bv = getSortTs(b.chat);
+                const ao = typeof a.chat.sidebarOrder === 'number' ? a.chat.sidebarOrder : Number.MAX_SAFE_INTEGER;
+                const bo = typeof b.chat.sidebarOrder === 'number' ? b.chat.sidebarOrder : Number.MAX_SAFE_INTEGER;
+                if (ao !== bo) return (ao - bo) * (state.sortDir === 'desc' ? 1 : -1);
+                return ((a.chat.lastSeenAt || 0) - (b.chat.lastSeenAt || 0)) * dir;
+            }
+
+            // sortKey === 'updatedAt'：与 Gemini 官方侧边栏最后修改排序保持一致
+            const aFresh =
+                a.chat.activityUpdatedAt && a.chat.activityUpdatedAt > (a.chat.sidebarSyncedAt || 0)
+                    ? a.chat.activityUpdatedAt
+                    : 0;
+            const bFresh =
+                b.chat.activityUpdatedAt && b.chat.activityUpdatedAt > (b.chat.sidebarSyncedAt || 0)
+                    ? b.chat.activityUpdatedAt
+                    : 0;
+            if (aFresh !== bFresh) {
+                return (aFresh - bFresh) * dir;
+            }
+
+            const aHasOrder = typeof a.chat.sidebarOrder === 'number';
+            const bHasOrder = typeof b.chat.sidebarOrder === 'number';
+            if (aHasOrder && bHasOrder) {
+                if (a.chat.sidebarOrder !== b.chat.sidebarOrder) {
+                    return (a.chat.sidebarOrder - b.chat.sidebarOrder) * (state.sortDir === 'desc' ? 1 : -1);
+                }
+            }
+
+            const av = a.chat.updatedAt || a.chat.createdAt || 0;
+            const bv = b.chat.updatedAt || b.chat.createdAt || 0;
             if (av !== bv) {
                 if (av === 0) return 1;
                 if (bv === 0) return -1;
                 return (av - bv) * dir;
             }
-            // 同时间戳或尚未捕获时间时，按 Gemini 侧边栏最后修改顺序（sidebarOrder 越小越新），绝不按字母顺序
-            const ao = typeof a.chat.sidebarOrder === 'number' ? a.chat.sidebarOrder : Number.MAX_SAFE_INTEGER;
-            const bo = typeof b.chat.sidebarOrder === 'number' ? b.chat.sidebarOrder : Number.MAX_SAFE_INTEGER;
-            if (ao !== bo) return (ao - bo) * (state.sortDir === 'desc' ? 1 : -1);
+            if (aHasOrder !== bHasOrder) {
+                return aHasOrder ? -1 : 1;
+            }
             return ((a.chat.lastSeenAt || 0) - (b.chat.lastSeenAt || 0)) * dir;
         });
 
@@ -381,30 +420,36 @@
         }
     }
 
-    function renderBulkTagSelect() {
+    function renderTagPickers() {
         const tags = getTagList(state.settings);
-        const prev = els.bulkTagSelect.value;
-        els.bulkTagSelect.textContent = '';
+        const preferred =
+            (els.subbarTagSelect.value && tags.includes(els.subbarTagSelect.value) && els.subbarTagSelect.value) ||
+            (els.bulkTagSelect.value && tags.includes(els.bulkTagSelect.value) && els.bulkTagSelect.value) ||
+            (state.settings.defaultTag && tags.includes(state.settings.defaultTag) && state.settings.defaultTag) ||
+            tags[0] ||
+            '';
 
-        const noneOpt = document.createElement('option');
-        noneOpt.value = '';
-        noneOpt.textContent = '（不附带标签）';
-        els.bulkTagSelect.appendChild(noneOpt);
-
-        for (const t of tags) {
-            const opt = document.createElement('option');
-            opt.value = t;
-            opt.textContent = t;
-            els.bulkTagSelect.appendChild(opt);
+        for (const selectEl of [els.subbarTagSelect, els.bulkTagSelect]) {
+            selectEl.textContent = '';
+            if (tags.length === 0) {
+                const emptyOpt = document.createElement('option');
+                emptyOpt.value = '';
+                emptyOpt.textContent = '（无可用标签）';
+                selectEl.appendChild(emptyOpt);
+            } else {
+                for (const t of tags) {
+                    const opt = document.createElement('option');
+                    opt.value = t;
+                    opt.textContent = t;
+                    selectEl.appendChild(opt);
+                }
+            }
+            selectEl.value = preferred;
         }
+    }
 
-        if (prev && tags.includes(prev)) {
-            els.bulkTagSelect.value = prev;
-        } else if (state.settings.defaultTag && tags.includes(state.settings.defaultTag)) {
-            els.bulkTagSelect.value = state.settings.defaultTag;
-        } else {
-            els.bulkTagSelect.value = '';
-        }
+    function getActiveActionTag() {
+        return (els.subbarTagSelect.value || els.bulkTagSelect.value || '').trim();
     }
 
     function updateCountsAndButtons(visibleItems) {
@@ -418,19 +463,30 @@
             els.btnExportAll.textContent = 'Export All';
         }
 
-        if (state.selectedIds.size > 0) {
+        const selCount = state.selectedIds.size;
+        if (selCount > 0) {
             els.bulkBar.style.display = 'flex';
-            els.selectedLabel.textContent = `已选 ${state.selectedIds.size} 项`;
+            els.selectedLabel.textContent = `已选 ${selCount} 项`;
+            els.btnQuickBatchAdd.textContent = `🕒 选中加时间戳 (${selCount})`;
+            els.btnQuickBatchRemove.textContent = `↩️ 选中移时间戳 (${selCount})`;
+            els.btnQuickTagAdd.textContent = `🏷️ 选中加标签 (${selCount})`;
+            els.btnQuickTagRemove.textContent = `🧹 选中移标签 (${selCount})`;
         } else {
             els.bulkBar.style.display = 'none';
+            els.btnQuickBatchAdd.textContent = '🕒 全部加时间戳';
+            els.btnQuickBatchRemove.textContent = '↩️ 全部移除时间戳';
+            els.btnQuickTagAdd.textContent = '🏷️ 全部加标签';
+            els.btnQuickTagRemove.textContent = '🧹 全部移除标签';
         }
 
         els.selectAllCheckbox.checked =
             visibleItems.length > 0 && visibleItems.every((item) => state.selectedIds.has(item.chat.id));
 
-        const missingBodyCount = state.allChats.filter((c) => !c.messages || c.messages.length === 0).length;
+        const needsHydrateCount = state.allChats.filter(
+            (c) => !c.messages || c.messages.length === 0 || c.bodyFormat !== 'markdown'
+        ).length;
         els.btnHydrateMissing.textContent =
-            missingBodyCount > 0 ? `📥 补全缺失正文 (${missingBodyCount})` : '📥 正文已完整';
+            needsHydrateCount > 0 ? `📥 补全/升级正文 (${needsHydrateCount})` : '📥 正文已完整';
     }
 
     function renderSortIndicators() {
@@ -449,59 +505,147 @@
     // 预览弹窗（支持关键词高亮与定位）
     // =========================================================================
 
+    function highlightHtmlContainer(rootEl, terms) {
+        if (!terms.length || !rootEl) return;
+        const pattern = terms.map(escapeRegExp).join('|');
+        const re = new RegExp(`(${pattern})`, 'gi');
+        const walker = document.createTreeWalker(rootEl, NodeFilter.SHOW_TEXT);
+        const textNodes = [];
+        let node;
+        while ((node = walker.nextNode())) {
+            if (node.nodeValue && re.test(node.nodeValue)) {
+                textNodes.push(node);
+            }
+            re.lastIndex = 0;
+        }
+        for (const tn of textNodes) {
+            const frag = document.createDocumentFragment();
+            appendHighlightedText(frag, tn.nodeValue, terms);
+            tn.parentNode?.replaceChild(frag, tn);
+        }
+    }
+
+    function formatPreviewLabel(format) {
+        if (format === 'markdown') return 'Markdown';
+        if (format === 'html') return 'HTML';
+        if (format === 'json') return 'JSON';
+        return 'Plain Text';
+    }
+
     function openViewModal(chat, focusMsgIndex = -1) {
         state.viewingChatId = chat.id;
         const terms = getSearchTerms(state.searchQuery);
+        const opts = getExportOptions();
+        const format = opts.format || 'text';
+
+        const supportsRendered = format === 'markdown' || format === 'html';
+        let effectiveMode = state.modalViewMode;
+        if (!supportsRendered || effectiveMode === 'auto') {
+            effectiveMode = format === 'html' ? 'rendered' : 'source';
+        }
+
+        els.modalViewToggle.style.display = supportsRendered ? 'inline-flex' : 'none';
+        els.btnModalSource.classList.toggle('active', effectiveMode === 'source');
+        els.btnModalRendered.classList.toggle('active', effectiveMode === 'rendered');
 
         els.modalTitle.textContent = chat.displayTitle || chat.title;
+        const activeOpts = [
+            opts.includeChat ? 'Chat' : null,
+            opts.includeThinking ? 'Thinking' : null,
+            opts.includeMetadata ? 'Metadata' : null,
+        ]
+            .filter(Boolean)
+            .join(' + ');
         const tagPart = chat.tags.length > 0 ? ` · Tags: ${chat.tags.join(', ')}` : '';
-        els.modalMeta.textContent = `ID: ${chat.id} · Created: ${formatDisplayDate(chat.createdAt || chat.firstSeenAt)} · Updated: ${formatDisplayDate(chat.updatedAt || chat.createdAt || chat.firstSeenAt)}${tagPart}`;
+        els.modalMeta.textContent = `预览格式: ${formatPreviewLabel(format)}（${activeOpts || '无内容选项'}）· Created: ${formatDisplayDate(chat.createdAt || chat.firstSeenAt)} · Updated: ${formatDisplayDate(chat.updatedAt || chat.createdAt || chat.firstSeenAt)}${tagPart}`;
         els.modalOpenLink.href = chat.url;
         els.modalMessages.textContent = '';
 
         const messages = Array.isArray(chat.messages) ? chat.messages : [];
+        const hasAnyThinking = messages.some((m) => Boolean(m.thinking));
         let scrollTarget = null;
 
-        if (messages.length === 0) {
-            const p = document.createElement('p');
-            p.style.color = 'var(--muted)';
-            p.textContent =
-                '尚未同步到该对话的正文消息。可在列表上方点击「📥 补全缺失正文」，或点击右上角「在 Gemini 中打开」进入一次该对话。';
-            els.modalMessages.appendChild(p);
+        if (opts.includeThinking && messages.length > 0 && !hasAnyThinking) {
+            const notice = document.createElement('div');
+            notice.className = 'preview-notice';
+            notice.textContent =
+                '提示：已勾选 Thinking，但该对话未捕获到思考过程（仅使用思考模型且在 Gemini 页面展开过“展示思考过程”的回复才会保存 Thinking 内容）。';
+            els.modalMessages.appendChild(notice);
+        }
+
+        if (effectiveMode === 'source') {
+            const serialized = serializeChat(chat, opts);
+            const pre = document.createElement('pre');
+            pre.className = `raw-export-preview${format === 'text' ? ' plain-font' : ''}`;
+            appendHighlightedText(pre, serialized, terms);
+            els.modalMessages.appendChild(pre);
         } else {
-            messages.forEach((m, idx) => {
-                const card = document.createElement('div');
-                card.className = `msg-card ${m.role === 'user' ? 'user' : 'model'}`;
-                if (idx === focusMsgIndex) {
-                    scrollTarget = card;
-                }
+            if (opts.includeMetadata) {
+                const metaCard = document.createElement('div');
+                metaCard.className = 'msg-card';
+                const metaRole = document.createElement('div');
+                metaRole.className = 'msg-role';
+                metaRole.textContent = 'Metadata';
+                const metaPre = document.createElement('pre');
+                metaPre.className = 'msg-content';
+                metaPre.textContent = [
+                    `ID: ${chat.id}`,
+                    `URL: ${chat.url}`,
+                    `Created: ${formatDisplayDate(chat.createdAt || chat.firstSeenAt)}`,
+                    `Updated: ${formatDisplayDate(chat.updatedAt || chat.createdAt || chat.firstSeenAt)}`,
+                    ...(chat.tags.length > 0 ? [`Tags: ${chat.tags.join(', ')}`] : []),
+                ].join('\n');
+                metaCard.append(metaRole, metaPre);
+                els.modalMessages.appendChild(metaCard);
+            }
 
-                const role = document.createElement('div');
-                role.className = 'msg-role';
-                role.textContent = m.role === 'user' ? 'User' : 'Gemini';
-                card.appendChild(role);
-
-                if (m.thinking) {
-                    const details = document.createElement('details');
-                    details.className = 'msg-thinking';
-                    if (terms.length > 0 && countKeywordHits(m.thinking, terms) > 0) {
-                        details.open = true;
+            if (!opts.includeChat) {
+                const p = document.createElement('p');
+                p.style.color = 'var(--muted)';
+                p.textContent = '已取消勾选 Chat，当前仅预览 Metadata。';
+                els.modalMessages.appendChild(p);
+            } else if (messages.length === 0) {
+                const p = document.createElement('p');
+                p.style.color = 'var(--muted)';
+                p.textContent =
+                    '尚未同步到该对话的正文消息。可在列表上方点击「📥 补全/升级正文」，或点击右上角「在 Gemini 中打开」进入一次该对话。';
+                els.modalMessages.appendChild(p);
+            } else {
+                messages.forEach((m, idx) => {
+                    const card = document.createElement('div');
+                    card.className = `msg-card ${m.role === 'user' ? 'user' : 'model'}`;
+                    if (idx === focusMsgIndex) {
+                        scrollTarget = card;
                     }
-                    const summary = document.createElement('summary');
-                    summary.textContent = 'Thinking';
-                    const pre = document.createElement('pre');
-                    appendHighlightedText(pre, m.thinking, terms);
-                    details.append(summary, pre);
-                    card.appendChild(details);
-                }
 
-                const content = document.createElement('pre');
-                content.className = 'msg-content';
-                appendHighlightedText(content, m.content || '', terms);
-                card.appendChild(content);
+                    const role = document.createElement('div');
+                    role.className = 'msg-role';
+                    role.textContent = m.role === 'user' ? 'User' : 'Gemini';
+                    card.appendChild(role);
 
-                els.modalMessages.appendChild(card);
-            });
+                    if (opts.includeThinking && m.thinking) {
+                        const details = document.createElement('details');
+                        details.className = 'msg-thinking';
+                        details.open = true;
+                        const summary = document.createElement('summary');
+                        summary.textContent = 'Thinking';
+                        const body = document.createElement('div');
+                        body.className = 'msg-html';
+                        body.innerHTML = renderMarkdownToHtml(m.thinking);
+                        highlightHtmlContainer(body, terms);
+                        details.append(summary, body);
+                        card.appendChild(details);
+                    }
+
+                    const htmlBody = document.createElement('div');
+                    htmlBody.className = 'msg-html';
+                    htmlBody.innerHTML = renderMarkdownToHtml(m.content || '');
+                    highlightHtmlContainer(htmlBody, terms);
+                    card.appendChild(htmlBody);
+
+                    els.modalMessages.appendChild(card);
+                });
+            }
         }
 
         els.modalBackdrop.style.display = 'flex';
@@ -519,9 +663,16 @@
     // 表格渲染
     // =========================================================================
 
+    function syncModeIndicator() {
+        const mode = state.settings.tagSyncMode || 'sync_title';
+        els.subbarSyncMode.value = mode;
+        els.syncModeDot.classList.toggle('local', mode === 'local_only');
+    }
+
     function renderTable() {
+        syncModeIndicator();
         renderFilterTabs();
-        renderBulkTagSelect();
+        renderTagPickers();
         const visibleItems = getFilteredSortedChats();
         updateCountsAndButtons(visibleItems);
         renderSortIndicators();
@@ -562,6 +713,21 @@
                     renderTable();
                 });
                 titleWrap.appendChild(tagBadge);
+            }
+
+            if (chat.hasLocalBadge) {
+                const localBadge = document.createElement('span');
+                localBadge.className = 'pill pill-sync-local';
+                localBadge.textContent = '📍 仅本地';
+                localBadge.title = '该对话的时间戳或标签仅保存在本地扩展内（未写入 Gemini 标题）';
+                titleWrap.appendChild(localBadge);
+            }
+            if (chat.hasGeminiBadge) {
+                const geminiBadge = document.createElement('span');
+                geminiBadge.className = 'pill pill-sync-gemini';
+                geminiBadge.textContent = '☁️ 已同步Gemini';
+                geminiBadge.title = '该对话的时间戳或标签已同步到 Gemini 侧边栏标题';
+                titleWrap.appendChild(geminiBadge);
             }
 
             if (chat.messageCount > 0) {
@@ -641,17 +807,29 @@
 
             const btnTsToggle = document.createElement('button');
             btnTsToggle.className = 'btn-row-link';
-            if (chat.hasTimestamp || chat.tags.length > 0) {
-                btnTsToggle.textContent = '↩️ 移除';
-                btnTsToggle.title = '移除该对话的时间戳与标签';
-                btnTsToggle.addEventListener('click', () => handleBatchRemoveAction([chat.id]));
+            if (chat.hasTimestamp) {
+                btnTsToggle.textContent = '↩️ 移时间';
+                btnTsToggle.title = '仅移除该对话的时间戳（保留标签）';
+                btnTsToggle.addEventListener('click', () => handleBatchRemoveTimestampAction([chat.id]));
             } else {
                 btnTsToggle.textContent = '🕒 加时间';
-                btnTsToggle.title = '给该对话补加时间戳';
+                btnTsToggle.title = '仅给该对话补加时间戳（按创建时间命名）';
                 btnTsToggle.addEventListener('click', () => handleBatchAddTimestampAction([chat.id]));
             }
 
-            actionsWrap.append(btnExport, btnView, btnTsToggle);
+            const btnTagToggle = document.createElement('button');
+            btnTagToggle.className = 'btn-row-link';
+            if (chat.tags.length > 0) {
+                btnTagToggle.textContent = '🧹 移标签';
+                btnTagToggle.title = '仅移除该对话的标签（保留时间戳）';
+                btnTagToggle.addEventListener('click', () => handleBatchClearTagAction([chat.id]));
+            } else {
+                btnTagToggle.textContent = '🏷️ 加标签';
+                btnTagToggle.title = '给该对话添加当前所选标签（保留时间戳）';
+                btnTagToggle.addEventListener('click', () => handleBatchSetTagAction([chat.id]));
+            }
+
+            actionsWrap.append(btnExport, btnView, btnTsToggle, btnTagToggle);
             tdActions.appendChild(actionsWrap);
 
             // CHECKBOX
@@ -698,10 +876,16 @@
                 cleanTitle: meta.cleanTitle,
                 displayTitle,
                 hasTimestamp: meta.hasTimestamp || hasLocalTs,
+                hasLocalBadge: hasLocalTs || localTags.length > 0,
+                hasGeminiBadge: meta.hasTimestamp || meta.tags.length > 0,
                 tags,
             };
         });
         renderTable();
+        if (state.viewingChatId) {
+            const activeChat = state.allChats.find((c) => c.id === state.viewingChatId);
+            if (activeChat) openViewModal(activeChat);
+        }
     }
 
     async function syncFromOpenGeminiTabs({ silent = false, fullReconcile = false } = {}) {
@@ -722,10 +906,9 @@
     async function handleBatchAddTimestampAction(targetIds) {
         const ids = Array.from(new Set(targetIds)).filter(Boolean);
         if (!ids.length) {
-            showToast('没有可补加时间戳的对话');
+            showToast('没有需要添加时间戳的对话');
             return;
         }
-        const tag = els.bulkTagSelect.value;
 
         if (state.settings.tagSyncMode === 'local_only') {
             const byId = new Map(state.allChats.map((c) => [c.id, c]));
@@ -742,22 +925,14 @@
                     skipped++;
                     continue;
                 }
-                const ts = state.settings.preferCapturedTime ? c.createdAt || c.firstSeenAt || Date.now() : Date.now();
+                const ts = state.settings.preferCapturedTime ? c.createdAt || Date.now() : Date.now();
                 let formatted = formatTimestamp(ts, tpl).trim();
                 if (pos === 'suffix' && formatted.endsWith('|')) {
                     formatted = formatted.replace(/\s*\|$/, '').trim();
                 }
-                const effectiveTag = tag || String(state.settings.defaultTag || '').trim();
-                const prevTags = Array.isArray(c.localTags) ? c.localTags : [];
-                const nextLocalTags = tag
-                    ? [tag]
-                    : effectiveTag && prevTags.length === 0
-                      ? [effectiveTag]
-                      : prevTags;
                 records.push({
                     id,
                     localTimestamp: { ms: ts, text: formatted, position: pos },
-                    localTags: nextLocalTags,
                 });
                 processedIds.push(id);
             }
@@ -768,31 +943,27 @@
             }
             state.selectedIds.clear();
             await loadData();
-            showToast(`已在扩展内本地添加时间戳：成功 ${records.length}，跳过 ${skipped}（未改动 Gemini 标题）`);
+            showToast(`已在扩展内添加时间戳：成功 ${records.length}，跳过 ${skipped}（保留原有标签）`);
             return;
         }
 
         await runBatchInGeminiTab({
             action: 'add_timestamp',
             chatIds: ids,
-            tag,
             forceReapply: false,
         });
     }
 
-    async function handleBatchRemoveAction(targetIds) {
+    async function handleBatchRemoveTimestampAction(targetIds) {
         const ids = Array.from(new Set(targetIds)).filter(Boolean);
         if (!ids.length) {
-            showToast('没有可移除时间戳或标签的对话');
+            showToast('没有可移除时间戳的对话');
             return;
         }
         const byId = new Map(state.allChats.map((c) => [c.id, c]));
         const needsGeminiRename = ids.some((id) => {
             const c = byId.get(id);
-            if (!c) return false;
-            if (hasTimestamp(c.title, state.settings)) return true;
-            if (extractTagsFromTitle(c.title, state.settings, c.appliedTags).length > 0) return true;
-            return false;
+            return Boolean(c && hasTimestamp(c.title, state.settings));
         });
 
         if (!needsGeminiRename) {
@@ -801,12 +972,10 @@
             for (const id of ids) {
                 const c = byId.get(id);
                 if (!c) continue;
-                if (c.localTimestamp || (Array.isArray(c.localTags) && c.localTags.length > 0)) {
+                if (c.localTimestamp) {
                     records.push({
                         id,
                         localTimestamp: null,
-                        localTags: [],
-                        appliedTags: null,
                         lastRename: null,
                     });
                     unmarkIds.push(id);
@@ -818,14 +987,79 @@
             }
             state.selectedIds.clear();
             await loadData();
-            showToast(`已移除 ${records.length} 条对话的扩展内时间戳与标签`);
+            showToast(`已移除 ${records.length} 条对话的扩展内时间戳（保留标签）`);
             return;
         }
 
         await runBatchInGeminiTab({
             action: 'remove_timestamp',
             chatIds: ids,
-            alsoRemoveTags: true,
+            alsoRemoveTags: false,
+        });
+    }
+
+    async function handleBatchSetTagAction(targetIds) {
+        const ids = Array.from(new Set(targetIds)).filter(Boolean);
+        if (!ids.length) {
+            showToast('没有需要添加标签的对话');
+            return;
+        }
+        const tag = getActiveActionTag();
+        if (!tag) {
+            showToast('请先在上方「标签下拉框」选择或添加一个标签');
+            return;
+        }
+        if (state.settings.tagSyncMode === 'local_only') {
+            await sendRuntimeMessage({
+                type: 'UPSERT_CHATS',
+                records: ids.map((id) => ({ id, localTags: [tag] })),
+            });
+            state.selectedIds.clear();
+            await loadData();
+            showToast(`已为 ${ids.length} 条对话本地添加标签「${tag}」`);
+            return;
+        }
+        await runBatchInGeminiTab({
+            action: 'set_tag',
+            chatIds: ids,
+            tag,
+        });
+    }
+
+    async function handleBatchClearTagAction(targetIds) {
+        const ids = Array.from(new Set(targetIds)).filter(Boolean);
+        if (!ids.length) {
+            showToast('没有可移除标签的对话');
+            return;
+        }
+        const byId = new Map(state.allChats.map((c) => [c.id, c]));
+        const needsGeminiRename = ids.some((id) => {
+            const c = byId.get(id);
+            return Boolean(c && extractTagsFromTitle(c.title, state.settings, c.appliedTags).length > 0);
+        });
+
+        if (!needsGeminiRename) {
+            const records = [];
+            for (const id of ids) {
+                const c = byId.get(id);
+                if (!c) continue;
+                if ((Array.isArray(c.localTags) && c.localTags.length > 0) || c.appliedTags) {
+                    records.push({ id, localTags: [], appliedTags: null });
+                }
+            }
+            if (records.length > 0) {
+                await sendRuntimeMessage({ type: 'UPSERT_CHATS', records });
+            }
+            state.selectedIds.clear();
+            await loadData();
+            showToast(`已移除 ${records.length} 条对话的标签（保留时间戳）`);
+            return;
+        }
+
+        await runBatchInGeminiTab({
+            action: 'set_tag',
+            chatIds: ids,
+            tag: '',
         });
     }
 
@@ -886,6 +1120,7 @@
             rawTitle: '量子力学基础介绍',
             timestampMs: Date.now(),
             settings: draft,
+            useDefaultTag: true,
         });
         els.cfgPreview.textContent =
             draft.tagSyncMode === 'local_only'
@@ -1009,11 +1244,63 @@
             opt.value = key;
             opt.textContent = item.label;
             els.cfgTagSyncMode.appendChild(opt);
+
+            const subOpt = document.createElement('option');
+            subOpt.value = key;
+            subOpt.textContent = key === 'local_only' ? '仅扩展内本地保存' : '同步到 Gemini 标题';
+            els.subbarSyncMode.appendChild(subOpt);
         }
+
+        els.subbarSyncMode.addEventListener('change', async () => {
+            const nextMode = els.subbarSyncMode.value || 'sync_title';
+            state.settings = await saveSettings({ tagSyncMode: nextMode });
+            syncModeIndicator();
+            els.cfgTagSyncMode.value = nextMode;
+            updateTagModalPreview();
+            showToast(
+                nextMode === 'local_only'
+                    ? '已切换为：仅扩展内本地保存（不改 Gemini 标题）'
+                    : '已切换为：同步到 Gemini 标题（侧边栏可见）'
+            );
+        });
 
         els.searchInput.addEventListener('input', () => {
             state.searchQuery = els.searchInput.value.trim();
             renderTable();
+        });
+
+        const refreshOpenModalIfAny = () => {
+            if (state.viewingChatId) {
+                const current = state.allChats.find((c) => c.id === state.viewingChatId);
+                if (current) openViewModal(current);
+            }
+        };
+
+        els.exportFormat.addEventListener('change', () => {
+            state.modalViewMode = 'auto';
+            renderTable();
+            refreshOpenModalIfAny();
+        });
+
+        for (const chk of [els.optChat, els.optThinking, els.optMetadata]) {
+            chk.addEventListener('change', refreshOpenModalIfAny);
+        }
+
+        els.btnModalSource.addEventListener('click', () => {
+            state.modalViewMode = 'source';
+            refreshOpenModalIfAny();
+        });
+        els.btnModalRendered.addEventListener('click', () => {
+            state.modalViewMode = 'rendered';
+            refreshOpenModalIfAny();
+        });
+
+        els.subbarTagSelect.addEventListener('change', () => {
+            els.bulkTagSelect.value = els.subbarTagSelect.value;
+        });
+
+        els.bulkTagSelect.addEventListener('change', () => {
+            els.subbarTagSelect.value = els.bulkTagSelect.value;
         });
 
         els.filterTabs.addEventListener('click', (e) => {
@@ -1052,7 +1339,7 @@
             exportMultipleChats(selectedVisible.length > 0 ? selectedVisible : visible);
         });
 
-        // 显眼位置快捷批量按钮（未勾选时自动针对当前视图全部未加时间 / 已加标记对话）
+        // 显眼位置快捷全部/选中操作按钮（时间戳与标签完全分离）
         els.btnQuickBatchAdd.addEventListener('click', () => {
             const selected = Array.from(state.selectedIds);
             const targetIds =
@@ -1072,9 +1359,30 @@
                     ? selected
                     : getFilteredSortedChats()
                           .map((item) => item.chat)
-                          .filter((c) => c.hasTimestamp || c.tags.length > 0)
+                          .filter((c) => c.hasTimestamp)
                           .map((c) => c.id);
-            handleBatchRemoveAction(targetIds);
+            handleBatchRemoveTimestampAction(targetIds);
+        });
+
+        els.btnQuickTagAdd.addEventListener('click', () => {
+            const selected = Array.from(state.selectedIds);
+            const targetIds =
+                selected.length > 0
+                    ? selected
+                    : getFilteredSortedChats().map((item) => item.chat.id);
+            handleBatchSetTagAction(targetIds);
+        });
+
+        els.btnQuickTagRemove.addEventListener('click', () => {
+            const selected = Array.from(state.selectedIds);
+            const targetIds =
+                selected.length > 0
+                    ? selected
+                    : getFilteredSortedChats()
+                          .map((item) => item.chat)
+                          .filter((c) => c.tags.length > 0)
+                          .map((c) => c.id);
+            handleBatchClearTagAction(targetIds);
         });
 
         // 批量操作条
@@ -1083,52 +1391,15 @@
         });
 
         els.btnBulkRemoveTs.addEventListener('click', () => {
-            handleBatchRemoveAction(Array.from(state.selectedIds));
+            handleBatchRemoveTimestampAction(Array.from(state.selectedIds));
         });
 
-        els.btnBulkSetTag.addEventListener('click', async () => {
-            const ids = Array.from(state.selectedIds);
-            if (!ids.length) return;
-            const tag = els.bulkTagSelect.value;
-            if (!tag) {
-                showToast('请先在左侧「操作标签」下拉框选择一个标签');
-                return;
-            }
-            if (state.settings.tagSyncMode === 'local_only') {
-                await sendRuntimeMessage({
-                    type: 'UPSERT_CHATS',
-                    records: ids.map((id) => ({ id, localTags: [tag] })),
-                });
-                state.selectedIds.clear();
-                await loadData();
-                showToast(`已为 ${ids.length} 条对话本地设置标签「${tag}」`);
-                return;
-            }
-            runBatchInGeminiTab({
-                action: 'set_tag',
-                chatIds: ids,
-                tag,
-            });
+        els.btnBulkSetTag.addEventListener('click', () => {
+            handleBatchSetTagAction(Array.from(state.selectedIds));
         });
 
-        els.btnBulkClearTags.addEventListener('click', async () => {
-            const ids = Array.from(state.selectedIds);
-            if (!ids.length) return;
-            if (state.settings.tagSyncMode === 'local_only') {
-                await sendRuntimeMessage({
-                    type: 'UPSERT_CHATS',
-                    records: ids.map((id) => ({ id, localTags: [] })),
-                });
-                state.selectedIds.clear();
-                await loadData();
-                showToast(`已清除 ${ids.length} 条对话的本地标签`);
-                return;
-            }
-            runBatchInGeminiTab({
-                action: 'set_tag',
-                chatIds: ids,
-                tag: '',
-            });
+        els.btnBulkClearTags.addEventListener('click', () => {
+            handleBatchClearTagAction(Array.from(state.selectedIds));
         });
 
         els.btnBulkHydrate.addEventListener('click', () => {
@@ -1151,10 +1422,10 @@
 
         els.btnHydrateMissing.addEventListener('click', () => {
             const missingIds = state.allChats
-                .filter((c) => !c.messages || c.messages.length === 0)
+                .filter((c) => !c.messages || c.messages.length === 0 || c.bodyFormat !== 'markdown')
                 .map((c) => c.id);
             if (!missingIds.length) {
-                showToast('所有已索引对话都已有正文内容');
+                showToast('所有已索引对话均已包含最新 Markdown 正文');
                 return;
             }
             runBatchInGeminiTab({

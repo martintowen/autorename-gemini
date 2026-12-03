@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Gemini Chat Manager & Auto Timestamp",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "Gemini 对话增强扩展：多格式时间戳与自定义标签命名（支持前/后置）、批量加/撤时间戳、标签分类管理、关键词预览搜索与多格式批量导出。",
   "icons": {
     "16": "icons/icon16.png",

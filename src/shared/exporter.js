@@ -182,6 +182,88 @@
         return html.join('\n');
     }
 
+    /** 将 Markdown 文本转换为无 Markdown 语法的干净纯文本（用于 Plain Text 预览与 .txt 导出）。 */
+    function markdownToPlainText(markdownText) {
+        const src = String(markdownText || '').replace(/\r\n/g, '\n');
+        if (!src.trim()) return '';
+
+        // 1. 提取 fenced code blocks，避免内部符号被当作 Markdown 语法剥离
+        const codeBlocks = [];
+        let out = src.replace(/(`{3,}|~{3,})([^\n]*)\n([\s\S]*?)\1/g, (_m, _fence, lang, code) => {
+            const idx = codeBlocks.length;
+            const cleanLang = String(lang || '').trim();
+            const cleanCode = String(code || '').replace(/\n+$/, '');
+            const header = cleanLang ? `[${cleanLang}]\n` : '';
+            codeBlocks.push(`${header}${cleanCode}`);
+            return `\u0000PTCODE${idx}\u0000`;
+        });
+
+        // 2. 提取行内代码，避免内部 * / # / _ 被误剥离
+        const inlineCodes = [];
+        out = out.replace(/``\s*([^\n]+?)\s*``|`([^`\n]+)`/g, (_m, c1, c2) => {
+            const idx = inlineCodes.length;
+            inlineCodes.push(c1 !== undefined ? c1 : c2 || '');
+            return `\u0000PTINLINE${idx}\u0000`;
+        });
+
+        // 3. 逐行处理块级语法（标题、分隔线、表格、引用、列表、块级公式）
+        const lines = out.split('\n');
+        const processed = [];
+        for (let i = 0; i < lines.length; i++) {
+            let line = lines[i];
+            const trimmed = line.trim();
+
+            if (/^\$\$$/.test(trimmed)) {
+                continue;
+            }
+            if (/^(?:---+|___+|\*\*\*+)$/.test(trimmed)) {
+                processed.push('────────────────────');
+                continue;
+            }
+            // 跳过 Markdown 表格分隔行 | --- | --- |
+            if (/^\s*\|?(?:\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?\s*$/.test(line)) {
+                continue;
+            }
+            // 表格数据行：去掉首尾竖线并保留分隔
+            if (/^\s*\|.*\|\s*$/.test(line)) {
+                const cells = line
+                    .trim()
+                    .replace(/^\|/, '')
+                    .replace(/\|$/, '')
+                    .split('|')
+                    .map((c) => c.trim());
+                line = cells.join(' | ');
+            } else {
+                // 标题
+                line = line.replace(/^\s{0,3}#{1,6}\s+/, '');
+                // 引用块
+                line = line.replace(/^\s*(?:>\s?)+/, '');
+                // 无序列表
+                line = line.replace(/^(\s*)[-*+]\s+/, '$1• ');
+            }
+            processed.push(line);
+        }
+        out = processed.join('\n');
+
+        // 4. 行内语法：图片、链接、加粗、斜体、删除线、转义符
+        out = out.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_m, alt) => (alt ? `[图片: ${alt}]` : '[图片]'));
+        out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+|mailto:[^\s)]+)\)/g, (_m, label, url) =>
+            label === url ? url : `${label} (${url})`
+        );
+        out = out.replace(/\*\*([^*\n]+)\*\*/g, '$1');
+        out = out.replace(/__([^_\n]+)__/g, '$1');
+        out = out.replace(/~~([^~\n]+)~~/g, '$1');
+        out = out.replace(/(^|[^\w*])\*([^*\n]+)\*(?!\*)/g, '$1$2');
+        out = out.replace(/(^|[^\w_])_([^_\n]+)_(?=[^\w_]|$)/g, '$1$2');
+        out = out.replace(/\\([\\`*_{}[\]()#+\-.!|>~])/g, '$1');
+
+        // 5. 还原行内代码与代码块
+        out = out.replace(/\u0000PTINLINE(\d+)\u0000/g, (_m, idx) => inlineCodes[Number(idx)] || '');
+        out = out.replace(/\u0000PTCODE(\d+)\u0000/g, (_m, idx) => codeBlocks[Number(idx)] || '');
+
+        return out.replace(/\n{3,}/g, '\n\n').trim();
+    }
+
     function getFormatMeta(format) {
         switch (format) {
             case 'markdown':
@@ -338,12 +420,13 @@ ${bodyHtml}
                             lines.push('');
                         } else {
                             lines.push('--- Thinking ---');
-                            lines.push(m.thinking);
+                            lines.push(markdownToPlainText(m.thinking));
                             lines.push('----------------');
                             lines.push('');
                         }
                     }
-                    lines.push((m.content || '').trim());
+                    const bodyText = isMd ? (m.content || '').trim() : markdownToPlainText(m.content || '');
+                    lines.push(bodyText);
                     lines.push('');
                 });
             }
@@ -361,6 +444,8 @@ ${bodyHtml}
     ns.exporter = {
         sanitizeFilename,
         getFormatMeta,
+        renderMarkdownToHtml,
+        markdownToPlainText,
         serializeChat,
         buildExportFilename,
     };

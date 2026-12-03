@@ -139,7 +139,11 @@
         if (!Array.isArray(msgs)) return false;
         for (const m of msgs) {
             const text = `${m?.content || ''}\n${m?.thinking || ''}`;
-            if (/(^|\n)\s{0,3}#{1,6}\s|\*\*[^*\n]+\*\*|```/.test(text)) {
+            if (
+                /(^|\n)\s{0,3}#{1,6}\s|\*\*[^*\n]+\*\*|```|`[^`\n]+`|(^|\n)\s*[-*+]\s+\S|(^|\n)\s*\d+\.\s+\S|(^|\n)\s*>\s+\S|\[[^\]]+\]\(https?:\/\/|\|[^\n]+\|/.test(
+                    text
+                )
+            ) {
                 return true;
             }
         }
@@ -154,7 +158,7 @@
     }
 
     function isRealTimestampSource(src) {
-        return src === 'api' || src === 'ssr' || src === 'activity' || src === 'title';
+        return src === 'api' || src === 'ssr' || src === 'activity';
     }
 
     function mergeChatRecord(existing, incoming) {
@@ -163,13 +167,19 @@
         const existingMsgs = Array.isArray(existing?.messages) ? existing.messages : [];
         const incomingMsgs = Array.isArray(incoming.messages) ? incoming.messages : [];
 
+        const existingBodyFormat =
+            existing?.bodyFormat || (existingMsgs.length > 0 && hasMarkdownMarkup(existingMsgs) ? 'markdown' : 'plain');
+        const incomingBodyFormat =
+            incoming.bodyFormat || (incomingMsgs.length > 0 && hasMarkdownMarkup(incomingMsgs) ? 'markdown' : 'plain');
+
         // 防止短暂加载空数组或明显残缺的骨架覆盖已有完整正文；若强制同步、升级为 Markdown 或内容更完整则更新
         let mergedMessages = existingMsgs;
+        let mergedBodyFormat = existingMsgs.length > 0 ? existingBodyFormat : incomingBodyFormat;
         if (incomingMsgs.length > 0) {
             const mdUpgrade =
-                incomingMsgs.length === existingMsgs.length &&
-                hasMarkdownMarkup(incomingMsgs) &&
-                !hasMarkdownMarkup(existingMsgs);
+                incomingBodyFormat === 'markdown' &&
+                existingBodyFormat !== 'markdown' &&
+                incomingMsgs.length >= existingMsgs.length;
             const shouldReplace =
                 incoming.forceMessages === true ||
                 existingMsgs.length === 0 ||
@@ -179,6 +189,7 @@
                     messagesCharScore(incomingMsgs) >= messagesCharScore(existingMsgs));
             if (shouldReplace) {
                 mergedMessages = incomingMsgs;
+                mergedBodyFormat = incomingBodyFormat;
             }
         }
 
@@ -192,7 +203,7 @@
         let timestampSource;
 
         if (incIsReal && !prevIsReal) {
-            // 真实的 API/SSR/活动时间优先覆盖早期仅观察到的占位时间
+            // 真实的 API/SSR/活动时间优先覆盖早期仅观察到或仅来自标题的时间
             createdAt = incoming.createdAt || null;
             updatedAt = incoming.updatedAt || incoming.createdAt || null;
             timestampSource = incSrc;
@@ -210,14 +221,20 @@
                       ? 'ssr'
                       : incSrc;
         } else {
+            // 非真实 API 时间（title / observed）：仅用于补充创建时间，绝不伪造 updatedAt
             createdAt = pickEarlierTimestamp(existing?.createdAt, incoming.createdAt);
-            updatedAt = pickLaterTimestamp(existing?.updatedAt, incoming.updatedAt) || null;
-            timestampSource = 'observed';
+            updatedAt = existing?.updatedAt || null;
+            timestampSource = incSrc === 'title' || prevSrc === 'title' ? 'title' : 'observed';
         }
 
+        let activityUpdatedAt =
+            typeof existing?.activityUpdatedAt === 'number' && Number.isFinite(existing.activityUpdatedAt)
+                ? existing.activityUpdatedAt
+                : null;
         if (typeof incoming.activityUpdatedAt === 'number' && incoming.activityUpdatedAt > 0) {
+            activityUpdatedAt = pickLaterTimestamp(activityUpdatedAt, incoming.activityUpdatedAt);
             updatedAt = pickLaterTimestamp(updatedAt, incoming.activityUpdatedAt);
-            if (!isRealTimestampSource(timestampSource) || timestampSource === 'title') {
+            if (!isRealTimestampSource(timestampSource)) {
                 timestampSource = 'activity';
             }
         }
@@ -281,6 +298,10 @@
             typeof incoming.sidebarOrder === 'number' && Number.isFinite(incoming.sidebarOrder)
                 ? incoming.sidebarOrder
                 : existing?.sidebarOrder ?? null;
+        const sidebarSyncedAt =
+            typeof incoming.sidebarSyncedAt === 'number' && Number.isFinite(incoming.sidebarSyncedAt)
+                ? incoming.sidebarSyncedAt
+                : existing?.sidebarSyncedAt ?? null;
 
         const record = {
             id,
@@ -289,11 +310,14 @@
             url: incoming.url || existing?.url || `https://gemini.google.com/app/${id}`,
             createdAt,
             updatedAt,
+            activityUpdatedAt,
             firstSeenAt,
             lastSeenAt: now,
             sidebarOrder,
+            sidebarSyncedAt,
             timestampSource,
             messages: mergedMessages,
+            bodyFormat: mergedMessages.length > 0 ? mergedBodyFormat : undefined,
             messageCount: mergedMessages.length || incoming.messageCount || existing?.messageCount || 0,
             lastRename,
         };
@@ -316,8 +340,11 @@
             prev.titleSource === next.titleSource &&
             prev.createdAt === next.createdAt &&
             prev.updatedAt === next.updatedAt &&
+            prev.activityUpdatedAt === next.activityUpdatedAt &&
             prev.sidebarOrder === next.sidebarOrder &&
+            prev.sidebarSyncedAt === next.sidebarSyncedAt &&
             prev.timestampSource === next.timestampSource &&
+            prev.bodyFormat === next.bodyFormat &&
             prev.url === next.url &&
             JSON.stringify(prev.lastRename || null) === JSON.stringify(next.lastRename || null) &&
             JSON.stringify(prev.localTags ?? null) === JSON.stringify(next.localTags ?? null) &&
@@ -327,7 +354,21 @@
         );
     }
 
-    async function upsertChats(records) {
+    function shiftDisplacedSidebarOrders(map, topOrderedIds) {
+        if (!Array.isArray(topOrderedIds) || topOrderedIds.length === 0) return false;
+        const topSet = new Set(topOrderedIds.map(canonicalChatId).filter(Boolean));
+        const k = topSet.size;
+        let changed = false;
+        for (const [id, rec] of Object.entries(map)) {
+            if (!topSet.has(canonicalChatId(id)) && typeof rec?.sidebarOrder === 'number' && rec.sidebarOrder < k) {
+                map[id] = { ...rec, sidebarOrder: k + rec.sidebarOrder };
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    async function upsertChats(records, { topOrderedIds = null } = {}) {
         if (!Array.isArray(records) || records.length === 0) return {};
         const map = await getChatsMap();
         let changed = false;
@@ -343,13 +384,17 @@
             }
         }
 
+        if (shiftDisplacedSidebarOrders(map, topOrderedIds)) {
+            changed = true;
+        }
+
         if (changed) {
             await storageSet({ [STORAGE_KEYS.CHATS]: map });
         }
         return map;
     }
 
-    async function reconcileChats(records, liveIds, { pruneMissing = false } = {}) {
+    async function reconcileChats(records, liveIds, { pruneMissing = false, topOrderedIds = null } = {}) {
         const map = await getChatsMap();
         let changed = false;
 
@@ -364,6 +409,10 @@
                     changed = true;
                 }
             }
+        }
+
+        if (shiftDisplacedSidebarOrders(map, topOrderedIds)) {
+            changed = true;
         }
 
         const removedIds = [];

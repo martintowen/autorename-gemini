@@ -31,7 +31,11 @@ importScripts('../shared/constants.js', '../shared/timestamp.js', '../shared/sto
         if (!msg || typeof msg !== 'object') return false;
 
         if (msg.type === 'UPSERT_CHATS') {
-            enqueueWrite(() => storage.upsertChats(msg.records || []))
+            enqueueWrite(() =>
+                storage.upsertChats(msg.records || [], {
+                    topOrderedIds: Array.isArray(msg.topOrderedIds) ? msg.topOrderedIds : null,
+                })
+            )
                 .then(() => sendResponse({ ok: true }))
                 .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
             return true;
@@ -41,6 +45,7 @@ importScripts('../shared/constants.js', '../shared/timestamp.js', '../shared/sto
             enqueueWrite(() =>
                 storage.reconcileChats(msg.records || [], msg.liveIds || [], {
                     pruneMissing: Boolean(msg.pruneMissing),
+                    topOrderedIds: Array.isArray(msg.topOrderedIds) ? msg.topOrderedIds : null,
                 })
             )
                 .then((res) => sendResponse({ ok: true, removedCount: res?.removedCount || 0 }))

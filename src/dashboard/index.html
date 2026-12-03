@@ -12,7 +12,7 @@
             <button id="btn-theme" class="icon-btn" title="切换浅色/深色主题">☀️</button>
             <img src="../../icons/icon48.png" alt="Logo" class="brand-logo" />
             <h1 class="brand-title">Browse Gemini Chats</h1>
-            <span class="version-badge">v2.1.0</span>
+            <span class="version-badge">v2.2.0</span>
         </div>
 
         <div class="topbar-center">
@@ -36,9 +36,9 @@
                 </select>
             </label>
 
-            <label class="check-opt"><input type="checkbox" id="opt-chat" checked /> <span>Chat</span></label>
-            <label class="check-opt"><input type="checkbox" id="opt-thinking" /> <span>Thinking</span></label>
-            <label class="check-opt"><input type="checkbox" id="opt-metadata" /> <span>Metadata</span></label>
+            <label class="check-opt" title="导出/预览 User 与 Gemini 对话正文"><input type="checkbox" id="opt-chat" checked /> <span>Chat</span></label>
+            <label class="check-opt" title="导出/预览思考过程（仅含思考模型且在页面展开过的思维链）"><input type="checkbox" id="opt-thinking" /> <span>Thinking</span></label>
+            <label class="check-opt" title="导出/预览元信息（ID、链接 URL、创建时间、最后修改时间、标签）"><input type="checkbox" id="opt-metadata" /> <span>Metadata</span></label>
 
             <button id="btn-export-all" class="btn-primary">Export All</button>
             <span id="showing-count" class="showing-count">Showing 0 of 0</span>
@@ -49,10 +49,18 @@
         <div class="filter-tabs" id="filter-tabs"></div>
 
         <div class="subbar-actions">
-            <button id="btn-quick-batch-add" class="btn-ghost" title="为选中对话（若未勾选则为全部未加时间对话）补加时间戳">🕒 批量加时间</button>
-            <button id="btn-quick-batch-remove" class="btn-ghost btn-danger-outline" title="移除选中对话（若未勾选则为全部已标记对话）的时间戳与标签">↩️ 批量移除时间/标签</button>
-            <button id="btn-manage-tags" class="btn-ghost">🏷️ 标签与命名设置</button>
-            <button id="btn-hydrate-missing" class="btn-ghost" title="自动加载尚未同步正文的对话，便于全文搜索与完整导出">📥 补全缺失正文</button>
+            <label class="sync-mode-control" title="查看与切换添加时间戳/标签的保存位置：保存在本地扩展内，或同步修改 Gemini 页面标题">
+                <span id="sync-mode-dot" class="sync-mode-dot"></span>
+                <span>保存方式：</span>
+                <select id="subbar-sync-mode" class="select-input"></select>
+            </label>
+            <button id="btn-quick-batch-add" class="btn-ghost" title="为选中对话（若未勾选则为全部未加时间对话）添加时间戳（保留标签）">🕒 全部加时间戳</button>
+            <button id="btn-quick-batch-remove" class="btn-ghost btn-danger-outline" title="移除选中对话（若未勾选则为全部已加时间对话）的时间戳（保留标签）">↩️ 全部移除时间戳</button>
+            <select id="subbar-tag-select" class="select-input" title="选择要批量添加的标签"></select>
+            <button id="btn-quick-tag-add" class="btn-ghost" title="为选中对话（若未勾选则为全部对话）添加所选标签（保留时间戳）">🏷️ 全部加标签</button>
+            <button id="btn-quick-tag-remove" class="btn-ghost btn-danger-outline" title="移除选中对话（若未勾选则为全部带标签对话）的标签（保留时间戳）">🧹 全部移除标签</button>
+            <button id="btn-manage-tags" class="btn-ghost">⚙️ 标签与命名设置</button>
+            <button id="btn-hydrate-missing" class="btn-ghost" title="自动加载缺失或未含 Markdown 格式的正文，便于全文搜索与完整导出">📥 补全/升级正文</button>
             <button id="btn-sync-tabs" class="btn-ghost">🔄 同步 Gemini 页面</button>
         </div>
     </section>
@@ -66,10 +74,10 @@
             </label>
         </div>
         <div class="bulk-bar-actions">
-            <button id="btn-bulk-add-ts" class="btn-ghost">🕒 批量加时间戳</button>
-            <button id="btn-bulk-remove-ts" class="btn-ghost btn-danger-outline">↩️ 批量移除时间与标签</button>
-            <button id="btn-bulk-set-tag" class="btn-ghost">🏷️ 批量设置标签</button>
-            <button id="btn-bulk-clear-tags" class="btn-ghost">🧹 仅清除标签</button>
+            <button id="btn-bulk-add-ts" class="btn-ghost">🕒 选中加时间戳</button>
+            <button id="btn-bulk-remove-ts" class="btn-ghost btn-danger-outline">↩️ 选中移时间戳</button>
+            <button id="btn-bulk-set-tag" class="btn-ghost">🏷️ 选中加标签</button>
+            <button id="btn-bulk-clear-tags" class="btn-ghost btn-danger-outline">🧹 选中移标签</button>
             <button id="btn-bulk-hydrate" class="btn-ghost">📥 同步选中正文</button>
             <button id="btn-bulk-delete" class="btn-ghost btn-danger">🗑️ 移除本地记录</button>
         </div>
@@ -113,6 +121,10 @@
                     <div id="modal-chat-meta" class="modal-meta"></div>
                 </div>
                 <div class="modal-header-actions">
+                    <div id="modal-view-toggle" class="modal-view-toggle" style="display: none;">
+                        <button type="button" id="btn-modal-source" class="btn-toggle active">📄 导出预览</button>
+                        <button type="button" id="btn-modal-rendered" class="btn-toggle">✨ 渲染预览</button>
+                    </div>
                     <a id="modal-open-link" class="btn-ghost" target="_blank" rel="noreferrer">在 Gemini 中打开 ↗</a>
                     <button id="modal-export-btn" class="btn-primary">Export</button>
                     <button id="modal-close-btn" class="icon-btn" title="关闭">✕</button>
@@ -147,7 +159,7 @@
                         <select id="cfg-tag-style" class="select-input"></select>
                     </label>
                     <label class="field">
-                        <span>默认附带标签</span>
+                        <span>新对话自动附带标签</span>
                         <select id="cfg-default-tag" class="select-input"></select>
                     </label>
                 </div>

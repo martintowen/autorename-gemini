@@ -10,9 +10,14 @@
         statusMsg: document.getElementById('status-msg'),
         btnOpenDashboard: document.getElementById('btn-open-dashboard'),
         btnRenameCurrent: document.getElementById('btn-rename-current'),
-        btnRemoveCurrent: document.getElementById('btn-remove-current'),
-        btnBatchUntimestamped: document.getElementById('btn-batch-untimestamped'),
-        btnBatchRemoveAll: document.getElementById('btn-batch-remove-all'),
+        btnRemoveCurrentTs: document.getElementById('btn-remove-current-ts'),
+        btnAllAddTs: document.getElementById('btn-all-add-ts'),
+        btnAllRemoveTs: document.getElementById('btn-all-remove-ts'),
+        actionTagSelect: document.getElementById('action-tag-select'),
+        btnTagCurrent: document.getElementById('btn-tag-current'),
+        btnRemoveCurrentTag: document.getElementById('btn-remove-current-tag'),
+        btnAllAddTag: document.getElementById('btn-all-add-tag'),
+        btnAllRemoveTag: document.getElementById('btn-all-remove-tag'),
         btnSyncNow: document.getElementById('btn-sync-now'),
         optEnabled: document.getElementById('opt-enabled'),
         optPreferCaptured: document.getElementById('opt-prefer-captured'),
@@ -72,6 +77,7 @@
     function renderTagOptionsAndChips() {
         const tags = getTagList(currentSettings);
         const prevVal = currentSettings.defaultTag || '';
+        const prevActionTag = els.actionTagSelect.value;
 
         els.optDefaultTag.textContent = '';
         const emptyOpt = document.createElement('option');
@@ -79,13 +85,33 @@
         emptyOpt.textContent = '不附加标签（仅时间戳）';
         els.optDefaultTag.appendChild(emptyOpt);
 
+        els.actionTagSelect.textContent = '';
+        if (tags.length === 0) {
+            const noTagOpt = document.createElement('option');
+            noTagOpt.value = '';
+            noTagOpt.textContent = '（请先在下方添加标签）';
+            els.actionTagSelect.appendChild(noTagOpt);
+        }
+
         for (const tag of tags) {
             const opt = document.createElement('option');
             opt.value = tag;
             opt.textContent = tag;
             els.optDefaultTag.appendChild(opt);
+
+            const actOpt = document.createElement('option');
+            actOpt.value = tag;
+            actOpt.textContent = tag;
+            els.actionTagSelect.appendChild(actOpt);
         }
         els.optDefaultTag.value = tags.includes(prevVal) ? prevVal : '';
+        if (prevActionTag && tags.includes(prevActionTag)) {
+            els.actionTagSelect.value = prevActionTag;
+        } else if (prevVal && tags.includes(prevVal)) {
+            els.actionTagSelect.value = prevVal;
+        } else if (tags.length > 0) {
+            els.actionTagSelect.value = tags[0];
+        }
 
         els.tagChips.textContent = '';
         for (const tag of tags) {
@@ -135,6 +161,7 @@
             rawTitle: '量子力学基础介绍',
             timestampMs: Date.now(),
             settings: draft,
+            useDefaultTag: true,
         });
         els.previewText.textContent =
             draft.tagSyncMode === 'local_only'
@@ -253,39 +280,39 @@
                 setStatus('请先打开 https://gemini.google.com/ 页面');
                 return;
             }
-            setStatus('正在补加时间戳…');
+            setStatus('正在给当前对话添加时间戳…');
             const res = await sendTabMessage(tab.id, { type: 'TRIGGER_RENAME_CURRENT' });
             if (res?.ok) {
                 await refreshStats();
-                setStatus(res.skipped ? '当前标题已有时间戳' : `已重命名：${res.newTitle || '成功'}`);
+                setStatus(res.skipped ? '当前标题已有时间戳' : `已添加时间戳：${res.newTitle || '成功'}`);
             } else {
-                setStatus('未能在当前标签页重命名，请切换到具体对话页面');
+                setStatus('未能在当前标签页操作，请切换到具体对话页面');
             }
         });
 
-        els.btnRemoveCurrent.addEventListener('click', async () => {
+        els.btnRemoveCurrentTs.addEventListener('click', async () => {
             const tab = await getActiveGeminiTab();
             if (!tab?.id) {
                 setStatus('请先打开 https://gemini.google.com/ 页面');
                 return;
             }
-            setStatus('正在移除时间戳与标签…');
-            const res = await sendTabMessage(tab.id, { type: 'TRIGGER_REMOVE_CURRENT', alsoRemoveTags: true });
+            setStatus('正在移除当前对话时间戳…');
+            const res = await sendTabMessage(tab.id, { type: 'TRIGGER_REMOVE_CURRENT', alsoRemoveTags: false });
             if (res?.ok) {
                 await refreshStats();
-                setStatus(res.skipped ? '当前标题未检测到时间戳或标签' : `已移除：${res.newTitle || '成功'}`);
+                setStatus(res.skipped ? '当前标题未检测到时间戳' : `已移除时间戳：${res.newTitle || '成功'}`);
             } else {
-                setStatus('未能移除，请切换到具体对话页面');
+                setStatus('未能移除时间戳，请切换到具体对话页面');
             }
         });
 
-        els.btnBatchUntimestamped.addEventListener('click', async () => {
+        els.btnAllAddTs.addEventListener('click', async () => {
             const tab = await getActiveGeminiTab();
             if (!tab?.id) {
                 setStatus('请先打开 https://gemini.google.com/ 页面');
                 return;
             }
-            setStatus('正在批量补加侧边栏未加时间戳对话…');
+            setStatus('正在全部添加时间戳（未加时间戳对话）…');
             const res = await sendTabMessage(tab.id, {
                 type: 'BATCH_OPERATION',
                 action: 'add_timestamp',
@@ -293,67 +320,167 @@
             });
             await refreshStats();
             if (res?.ok) {
-                setStatus(`批量完成：成功 ${res.succeeded || 0}，跳过 ${res.skipped || 0}，失败 ${res.failed || 0}`);
+                setStatus(`全部添加时间戳完成：成功 ${res.succeeded || 0}，跳过 ${res.skipped || 0}，失败 ${res.failed || 0}`);
             } else {
-                setStatus('批量执行未能启动，请确认页面已加载完成');
+                setStatus('操作未能启动，请确认页面已加载完成');
             }
         });
 
-        els.btnBatchRemoveAll.addEventListener('click', async () => {
+        els.btnAllRemoveTs.addEventListener('click', async () => {
             const chatsMap = await getChatsMap();
-            const targets = Object.values(chatsMap).filter(
-                (c) =>
-                    hasTimestamp(c.title, currentSettings) ||
-                    extractTagsFromTitle(c.title, currentSettings, c.appliedTags).length > 0 ||
-                    Boolean(c.localTimestamp) ||
-                    (Array.isArray(c.localTags) && c.localTags.length > 0)
+            const storedTargets = Object.values(chatsMap).filter(
+                (c) => hasTimestamp(c.title, currentSettings) || Boolean(c.localTimestamp)
             );
-            if (!targets.length) {
-                setStatus('当前没有带时间戳或标签的对话');
-                return;
-            }
-            const needsGeminiRename = targets.some(
-                (c) =>
-                    hasTimestamp(c.title, currentSettings) ||
-                    extractTagsFromTitle(c.title, currentSettings, c.appliedTags).length > 0
-            );
+            const needsGeminiRename = storedTargets.some((c) => hasTimestamp(c.title, currentSettings));
 
-            if (!needsGeminiRename) {
-                const records = targets.map((c) => ({
+            const tab = await getActiveGeminiTab();
+            if (tab?.id) {
+                setStatus('正在全部移除时间戳（保留标签）…');
+                const res = await sendTabMessage(tab.id, {
+                    type: 'BATCH_OPERATION',
+                    action: 'remove_timestamp',
+                    scope: 'all_timestamped',
+                    alsoRemoveTags: false,
+                });
+                await refreshStats();
+                if (res?.ok) {
+                    setStatus(`全部移除时间戳完成：成功 ${res.succeeded || 0}，跳过 ${res.skipped || 0}，失败 ${res.failed || 0}`);
+                    return;
+                }
+            }
+
+            if (!needsGeminiRename && storedTargets.length > 0) {
+                const records = storedTargets.map((c) => ({
                     id: c.id,
                     localTimestamp: null,
-                    localTags: [],
-                    appliedTags: null,
                     lastRename: null,
                 }));
                 await new Promise((r) => chrome.runtime.sendMessage({ type: 'UPSERT_CHATS', records }, r));
                 await new Promise((r) =>
-                    chrome.runtime.sendMessage({ type: 'UNMARK_PROCESSED', ids: targets.map((c) => c.id) }, r)
+                    chrome.runtime.sendMessage({ type: 'UNMARK_PROCESSED', ids: storedTargets.map((c) => c.id) }, r)
                 );
                 await refreshStats();
-                setStatus(`已移除 ${targets.length} 条对话的扩展内时间戳与标签`);
+                setStatus(`已全部移除 ${storedTargets.length} 条对话的扩展内时间戳`);
                 return;
             }
 
+            setStatus(tab?.id ? '全部移除未能启动，请确认页面已加载完成' : '请先打开 https://gemini.google.com/ 页面');
+        });
+
+        els.btnTagCurrent.addEventListener('click', async () => {
+            const tag = (els.actionTagSelect.value || '').trim();
+            if (!tag) {
+                setStatus('请先选择一个标签（或先添加自定义标签）');
+                return;
+            }
             const tab = await getActiveGeminiTab();
             if (!tab?.id) {
                 setStatus('请先打开 https://gemini.google.com/ 页面');
                 return;
             }
-            const targetIds = targets.map((c) => c.id);
-            setStatus(`正在批量移除 ${targetIds.length} 条对话的时间戳与标签…`);
+            setStatus(`正在添加标签「${tag}」…`);
+            const res = await sendTabMessage(tab.id, { type: 'TRIGGER_TAG_CURRENT', tag });
+            if (res?.ok) {
+                await refreshStats();
+                setStatus(res.skipped ? `当前已包含标签「${tag}」` : `已添加标签「${tag}」`);
+            } else {
+                setStatus('未能添加标签，请切换到具体对话页面');
+            }
+        });
+
+        els.btnRemoveCurrentTag.addEventListener('click', async () => {
+            const tab = await getActiveGeminiTab();
+            if (!tab?.id) {
+                setStatus('请先打开 https://gemini.google.com/ 页面');
+                return;
+            }
+            setStatus('正在移除当前对话标签…');
+            const res = await sendTabMessage(tab.id, { type: 'TRIGGER_TAG_CURRENT', tag: '' });
+            if (res?.ok) {
+                await refreshStats();
+                setStatus(res.skipped ? '当前对话没有可移除的标签' : '已移除当前对话标签');
+            } else {
+                setStatus('未能移除标签，请切换到具体对话页面');
+            }
+        });
+
+        els.btnAllAddTag.addEventListener('click', async () => {
+            const tag = (els.actionTagSelect.value || '').trim();
+            if (!tag) {
+                setStatus('请先选择一个标签（或先添加自定义标签）');
+                return;
+            }
+            if (currentSettings.tagSyncMode === 'local_only') {
+                const chatsMap = await getChatsMap();
+                const allIds = Object.keys(chatsMap);
+                if (allIds.length > 0) {
+                    const records = allIds.map((id) => ({ id, localTags: [tag] }));
+                    await new Promise((r) => chrome.runtime.sendMessage({ type: 'UPSERT_CHATS', records }, r));
+                    await refreshStats();
+                    setStatus(`已全部添加标签「${tag}」至 ${allIds.length} 条对话`);
+                    return;
+                }
+            }
+            const tab = await getActiveGeminiTab();
+            if (!tab?.id) {
+                setStatus('请先打开 https://gemini.google.com/ 页面');
+                return;
+            }
+            setStatus(`正在全部添加标签「${tag}」…`);
             const res = await sendTabMessage(tab.id, {
                 type: 'BATCH_OPERATION',
-                action: 'remove_timestamp',
-                chatIds: targetIds,
-                alsoRemoveTags: true,
+                action: 'set_tag',
+                scope: 'all',
+                tag,
             });
             await refreshStats();
             if (res?.ok) {
-                setStatus(`批量移除完成：成功 ${res.succeeded || 0}，跳过 ${res.skipped || 0}，失败 ${res.failed || 0}`);
+                setStatus(`全部添加标签完成：成功 ${res.succeeded || 0}，跳过 ${res.skipped || 0}，失败 ${res.failed || 0}`);
             } else {
-                setStatus('批量移除未能启动，请确认页面已加载完成');
+                setStatus('操作未能启动，请确认页面已加载完成');
             }
+        });
+
+        els.btnAllRemoveTag.addEventListener('click', async () => {
+            const chatsMap = await getChatsMap();
+            const storedTagged = Object.values(chatsMap).filter(
+                (c) =>
+                    extractTagsFromTitle(c.title, currentSettings, c.appliedTags).length > 0 ||
+                    (Array.isArray(c.localTags) && c.localTags.length > 0)
+            );
+            const needsGeminiRename = storedTagged.some(
+                (c) => extractTagsFromTitle(c.title, currentSettings, c.appliedTags).length > 0
+            );
+
+            const tab = await getActiveGeminiTab();
+            if (tab?.id) {
+                setStatus('正在全部移除标签（保留时间戳）…');
+                const res = await sendTabMessage(tab.id, {
+                    type: 'BATCH_OPERATION',
+                    action: 'set_tag',
+                    scope: 'all_tagged',
+                    tag: '',
+                });
+                await refreshStats();
+                if (res?.ok) {
+                    setStatus(`全部移除标签完成：成功 ${res.succeeded || 0}，跳过 ${res.skipped || 0}，失败 ${res.failed || 0}`);
+                    return;
+                }
+            }
+
+            if (!needsGeminiRename && storedTagged.length > 0) {
+                const records = storedTagged.map((c) => ({
+                    id: c.id,
+                    localTags: [],
+                    appliedTags: null,
+                }));
+                await new Promise((r) => chrome.runtime.sendMessage({ type: 'UPSERT_CHATS', records }, r));
+                await refreshStats();
+                setStatus(`已全部移除 ${storedTagged.length} 条对话的标签`);
+                return;
+            }
+
+            setStatus(tab?.id ? '全部移除标签未能启动，请确认页面已加载完成' : '请先打开 https://gemini.google.com/ 页面');
         });
 
         els.btnSyncNow.addEventListener('click', async () => {

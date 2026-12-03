@@ -19,14 +19,30 @@
 
     <section class="actions">
         <button id="btn-open-dashboard" class="btn btn-primary">📋 打开对话管理与导出面板</button>
+
+        <div class="action-group-title">🕒 时间戳操作</div>
         <div class="action-row">
-            <button id="btn-rename-current" class="btn btn-secondary">🕒 补加当前时间戳</button>
-            <button id="btn-remove-current" class="btn btn-secondary">↩️ 移除时间与标签</button>
+            <button id="btn-rename-current" class="btn btn-secondary">🕒 当前加时间戳</button>
+            <button id="btn-remove-current-ts" class="btn btn-secondary">↩️ 当前移时间戳</button>
         </div>
         <div class="action-row">
-            <button id="btn-batch-untimestamped" class="btn btn-secondary">⚡ 批量补加时间戳</button>
-            <button id="btn-batch-remove-all" class="btn btn-secondary">🧹 批量移除时间/标签</button>
+            <button id="btn-all-add-ts" class="btn btn-secondary">🕒 全部添加时间戳</button>
+            <button id="btn-all-remove-ts" class="btn btn-secondary">↩️ 全部移除时间戳</button>
         </div>
+
+        <div class="action-group-header">
+            <span class="action-group-title">🏷️ 标签操作</span>
+            <select id="action-tag-select" class="action-tag-select" title="选择要添加的标签"></select>
+        </div>
+        <div class="action-row">
+            <button id="btn-tag-current" class="btn btn-secondary">🏷️ 当前加标签</button>
+            <button id="btn-remove-current-tag" class="btn btn-secondary">🧹 当前移标签</button>
+        </div>
+        <div class="action-row">
+            <button id="btn-all-add-tag" class="btn btn-secondary">🏷️ 全部添加标签</button>
+            <button id="btn-all-remove-tag" class="btn btn-secondary">🧹 全部移除标签</button>
+        </div>
+
         <button id="btn-sync-now" class="btn btn-secondary">🔄 同步 Gemini 对话列表</button>
         <div id="status-msg" class="status-msg"></div>
     </section>
@@ -69,7 +85,7 @@
 
         <div class="field-row">
             <label class="field">
-                <span>默认附带标签</span>
+                <span>新对话自动附带标签</span>
                 <select id="opt-default-tag"></select>
             </label>
             <label class="field">

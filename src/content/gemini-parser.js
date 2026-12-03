@@ -230,8 +230,8 @@
             const text = s.textContent || '';
             if (!text.includes('c_') && !text.includes('AF_initDataCallback')) continue;
 
-            // 匹配 AF_initDataCallback({..., data:[...]}) 中的 data 数组（括号配对，避免字符串里的 } 截断）
-            const dataKeyRe = /data\s*:\s*\[/g;
+            // 匹配 AF_initDataCallback({..., data:[...]}) 或 data:function(){return [...]} 中的 data 数组
+            const dataKeyRe = /data\s*:\s*(?:function\s*\([^)]*\)\s*\{\s*return\s*)?\[/g;
             let dk;
             while ((dk = dataKeyRe.exec(text)) !== null) {
                 const openIdx = text.indexOf('[', dk.index);
